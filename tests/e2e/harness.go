@@ -28,7 +28,9 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"math/big"
@@ -327,32 +329,118 @@ func (h *Harness) WaitRollout(kind, name, namespace string, timeout time.Duratio
 	h.Kubectl("rollout", "status", kind+"/"+name, "-n", namespace, "--timeout="+timeout.String())
 }
 
+// PodInfo is the subset of a Kubernetes Pod object needed by e2e
+// helpers that target a specific live pod (for port-forwarding or
+// direct pod-IP probes).
+type PodInfo struct {
+	Name     string
+	NodeName string
+	PodIP    string
+}
+
+// RunningPod selects a live, Running, non-terminating pod matching
+// labelSelector in namespace (and optionally pinned to nodeName),
+// preferring a Ready pod when multiple exist.
+func (h *Harness) RunningPod(namespace, labelSelector, nodeName string) (PodInfo, error) {
+	fieldSelector := "status.phase=Running"
+	if nodeName != "" {
+		fieldSelector += ",spec.nodeName=" + nodeName
+	}
+	out, err := h.KubectlOutput("get", "pod", "-n", namespace,
+		"-l", labelSelector,
+		"--field-selector", fieldSelector,
+		"-o", "json")
+	if err != nil {
+		return PodInfo{}, err
+	}
+	var list struct {
+		Items []struct {
+			Metadata struct {
+				Name              string `json:"name"`
+				DeletionTimestamp string `json:"deletionTimestamp"`
+			} `json:"metadata"`
+			Spec struct {
+				NodeName string `json:"nodeName"`
+			} `json:"spec"`
+			Status struct {
+				Phase      string `json:"phase"`
+				PodIP      string `json:"podIP"`
+				Conditions []struct {
+					Type   string `json:"type"`
+					Status string `json:"status"`
+				} `json:"conditions"`
+			} `json:"status"`
+		} `json:"items"`
+	}
+	if err := json.Unmarshal([]byte(out), &list); err != nil {
+		return PodInfo{}, fmt.Errorf("parsing pod list JSON: %w", err)
+	}
+	var fallback *PodInfo
+	for _, item := range list.Items {
+		if item.Metadata.Name == "" || item.Status.Phase != "Running" || item.Metadata.DeletionTimestamp != "" {
+			continue
+		}
+		info := PodInfo{
+			Name:     item.Metadata.Name,
+			NodeName: item.Spec.NodeName,
+			PodIP:    item.Status.PodIP,
+		}
+		for _, c := range item.Status.Conditions {
+			if c.Type == "Ready" && c.Status == "True" {
+				return info, nil
+			}
+		}
+		if fallback == nil {
+			fallback = &info
+		}
+	}
+	if fallback != nil {
+		return *fallback, nil
+	}
+	return PodInfo{}, fmt.Errorf("no live Running pod found")
+}
+
 // PortForward starts `kubectl port-forward` to the target and returns
 // once the tunnel is listening. The forward is torn down via t.Cleanup.
 // target is e.g. "ds/ollie-agent"; returns the local base URL.
 func (h *Harness) PortForward(target, namespace string, localPort, remotePort int) string {
+	h.t.Helper()
+	base, err := h.TryPortForward(target, namespace, localPort, remotePort)
+	if err != nil {
+		h.t.Fatalf("port-forward to %s: %v", target, err)
+	}
+	return base
+}
+
+// TryPortForward is the non-fatal form of PortForward: it returns an
+// error if the tunnel cannot be established (e.g. a target pod
+// disappeared or transitioned out of Running) so retry loops can
+// re-select a pod and retry cleanly. On success the forward is torn
+// down via t.Cleanup; on error the child process is stopped before
+// returning.
+func (h *Harness) TryPortForward(target, namespace string, localPort, remotePort int) (string, error) {
 	h.t.Helper()
 	cmd := exec.Command("kubectl", "--context", h.context(),
 		"port-forward", "-n", namespace, target,
 		fmt.Sprintf("%d:%d", localPort, remotePort))
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
-		h.t.Fatalf("port-forward stdout pipe: %v", err)
+		return "", fmt.Errorf("port-forward stdout pipe: %w", err)
 	}
 	cmd.Stderr = cmd.Stdout
 	if err := cmd.Start(); err != nil {
-		h.t.Fatalf("starting port-forward: %v", err)
+		return "", fmt.Errorf("starting port-forward: %w", err)
 	}
-	h.t.Cleanup(func() {
-		_ = cmd.Process.Kill()
-		_ = cmd.Wait()
-	})
 
 	ready := make(chan error, 1)
+	done := make(chan struct{})
 	go func() {
+		defer close(done)
 		scanner := bufio.NewScanner(stdout)
+		var lastLine string
 		for scanner.Scan() {
 			line := scanner.Text()
+			lastLine = line
 			h.t.Logf("port-forward: %s", line)
 			if strings.Contains(line, "Forwarding from") {
 				ready <- nil
@@ -362,17 +450,80 @@ func (h *Harness) PortForward(target, namespace string, localPort, remotePort in
 				return
 			}
 		}
-		ready <- fmt.Errorf("port-forward exited before forwarding: %v", scanner.Err())
+		if err := scanner.Err(); err != nil {
+			ready <- fmt.Errorf("port-forward exited before forwarding: %w", err)
+			return
+		}
+		if lastLine != "" {
+			ready <- fmt.Errorf("port-forward exited before forwarding: %s", lastLine)
+			return
+		}
+		ready <- fmt.Errorf("port-forward exited before forwarding")
 	}()
+
+	stop := func() {
+		if err := cmd.Process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
+			h.t.Logf("killing port-forward to %s: %v", target, err)
+		}
+		<-done
+		if err := cmd.Wait(); err != nil {
+			h.t.Logf("port-forward to %s exited: %v", target, err)
+		}
+	}
+
 	select {
 	case err := <-ready:
 		if err != nil {
-			h.t.Fatalf("port-forward to %s: %v", target, err)
+			stop()
+			return "", err
 		}
 	case <-time.After(30 * time.Second):
-		h.t.Fatalf("port-forward to %s: timed out waiting for tunnel", target)
+		stop()
+		return "", fmt.Errorf("timed out waiting for tunnel")
 	}
-	return fmt.Sprintf("http://127.0.0.1:%d", localPort)
+	h.t.Cleanup(stop)
+	return fmt.Sprintf("http://127.0.0.1:%d", localPort), nil
+}
+
+// PortForwardAgentOnNode selects a live, Running (non-terminating)
+// ollie-agent pod on node and port-forwards its :9090 scrape port,
+// retrying if the pod disappears, fails to port-forward, or stops
+// answering self-observability metrics (e.g. during DaemonSet churn
+// after TestDegradedOnAgentLoss). Each attempt uses a fresh local port
+// so a lingering forward can never collide with the next one.
+func (h *Harness) PortForwardAgentOnNode(node string, localPort int) string {
+	h.t.Helper()
+	const maxAttempts = 6
+	var lastErr error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		agentPod, err := h.RunningPod("ollie-system", "app.kubernetes.io/component=agent", node)
+		if err != nil {
+			lastErr = fmt.Errorf("selecting agent pod: %w", err)
+			h.t.Logf("live agent pod on %s not resolvable yet (attempt %d/%d): %v", node, attempt+1, maxAttempts, err)
+			if attempt+1 < maxAttempts {
+				time.Sleep(5 * time.Second)
+			}
+			continue
+		}
+		candidate, err := h.TryPortForward("pod/"+agentPod.Name, "ollie-system", localPort+attempt, 9090)
+		if err != nil {
+			lastErr = fmt.Errorf("port-forwarding pod/%s: %w", agentPod.Name, err)
+			h.t.Logf("port-forward to agent pod %s on %s failed (attempt %d/%d): %v", agentPod.Name, node, attempt+1, maxAttempts, err)
+			if attempt+1 < maxAttempts {
+				time.Sleep(5 * time.Second)
+			}
+			continue
+		}
+		if h.PollHTTPUntil(candidate+"/metrics", 45*time.Second, func(b string) bool {
+			return strings.Contains(b, "ollie_")
+		}) {
+			return candidate
+		}
+		lastErr = fmt.Errorf("agent self-obs metrics did not answer through pod/%s at %s", agentPod.Name, candidate)
+		h.t.Logf("agent self-obs not answering through %s on attempt %d/%d (pod %s); re-selecting", candidate, attempt+1, maxAttempts, agentPod.Name)
+	}
+	h.t.Fatalf("agent scrape on node %s never became live after %d attempts (last error: %v)", node, maxAttempts, lastErr)
+	return ""
 }
 
 // PortForwardTLS is PortForward with an https base URL, for the query

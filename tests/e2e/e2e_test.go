@@ -64,19 +64,14 @@ func TestCaptureSmokeHTTP(t *testing.T) {
 	// own node's traffic, so forward the agent on the echo pod's node
 	// specifically — `ds/ollie-agent` picks an arbitrary pod and would
 	// coin-flip this test.
-	echoNode, err := h.KubectlOutput("get", "pod", "-n", "default", "-l", "app=echo",
-		"-o", "jsonpath={.items[0].spec.nodeName}")
+	echoPod, err := h.RunningPod("default", "app=echo", "")
 	if err != nil {
-		t.Fatalf("echo node: %v", err)
+		t.Fatalf("echo pod: %v", err)
 	}
-	agentPod, err := h.KubectlOutput("get", "pod", "-n", "ollie-system",
-		"-l", "app.kubernetes.io/component=agent",
-		"--field-selector", "spec.nodeName="+strings.TrimSpace(echoNode),
-		"-o", "jsonpath={.items[0].metadata.name}")
-	if err != nil {
-		t.Fatalf("agent pod on %s: %v", echoNode, err)
+	if echoPod.NodeName == "" {
+		t.Fatalf("echo pod %s has empty nodeName", echoPod.Name)
 	}
-	base := h.PortForward("pod/"+strings.TrimSpace(agentPod), "ollie-system", 19090, 9090)
+	base := h.PortForwardAgentOnNode(echoPod.NodeName, 19090)
 
 	// Agent self-observability must be present immediately.
 	h.PollHTTP(base+"/metrics", 1*time.Minute, "agent self-obs metrics",
@@ -763,13 +758,14 @@ func TestAuthBoundaries(t *testing.T) {
 		t.Fatalf("expected TCP_OK + certless rejection (HTTPS_ERROR or 401/403, never 200) from :6443 mTLS; got: %s", out)
 	}
 
-	agentIP, err := h.KubectlOutput("get", "pod", "-n", "ollie-system",
-		"-l", "app.kubernetes.io/component=agent",
-		"-o", "jsonpath={.items[0].status.podIP}")
+	agentPod, err := h.RunningPod("ollie-system", "app.kubernetes.io/component=agent", "")
 	if err != nil {
-		t.Fatalf("agent pod IP: %v", err)
+		t.Fatalf("agent pod: %v", err)
 	}
-	agentIP = strings.TrimSpace(agentIP)
+	agentIP := agentPod.PodIP
+	if agentIP == "" {
+		t.Fatalf("agent pod %s has empty podIP", agentPod.Name)
+	}
 
 	// Boundary 2a — NetworkPolicy (#143). The agent scrape port :9090
 	// carries cross-namespace k8s.* identity and traffic volumes;
