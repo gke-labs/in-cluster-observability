@@ -15,6 +15,7 @@
 package queryserver
 
 import (
+	"bytes"
 	"encoding/json"
 	"net"
 	"net/http"
@@ -22,10 +23,13 @@ import (
 	"testing"
 
 	collogspb "go.opentelemetry.io/proto/otlp/collector/logs/v1"
+	coltracepb "go.opentelemetry.io/proto/otlp/collector/trace/v1"
 	commonpb "go.opentelemetry.io/proto/otlp/common/v1"
 	logspb "go.opentelemetry.io/proto/otlp/logs/v1"
 	resourcepb "go.opentelemetry.io/proto/otlp/resource/v1"
+	tracepb "go.opentelemetry.io/proto/otlp/trace/v1"
 	"google.golang.org/grpc"
+	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 
 	pkgpb "github.com/gke-labs/in-cluster-observability/opentelemetry/pkg/pb"
@@ -75,7 +79,20 @@ func TestDiscoveryRedirect(t *testing.T) {
 
 type fakeQueryServiceServer struct {
 	pkgpb.UnimplementedQueryServiceServer
-	logsToReturn [][]byte
+	logsToReturn   [][]byte
+	tracesToReturn [][]byte
+}
+
+func (f *fakeQueryServiceServer) Query(req *pkgpb.QueryRequest, stream grpc.ServerStreamingServer[pkgpb.QueryResponse]) error {
+	if len(f.logsToReturn) > 0 || len(f.tracesToReturn) > 0 {
+		if err := stream.Send(&pkgpb.QueryResponse{
+			Logs:   f.logsToReturn,
+			Traces: f.tracesToReturn,
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (f *fakeQueryServiceServer) SearchLogs(req *pkgpb.SearchLogsRequest, stream grpc.ServerStreamingServer[pkgpb.SearchLogsResponse]) error {
@@ -195,5 +212,78 @@ func TestQueryServer_SearchLogs(t *testing.T) {
 	var rawLogs collogspb.ExportLogsServiceRequest
 	if err := json.Unmarshal(res.Raw, &rawLogs); err != nil {
 		t.Errorf("raw field is not a valid JSON representation of ExportLogsServiceRequest: %v", err)
+	}
+}
+
+func TestQueryServer_QueryTraces(t *testing.T) {
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("failed to listen on TCP: %v", err)
+	}
+	defer lis.Close()
+
+	grpcServer := grpc.NewServer()
+	traceRecord := &coltracepb.ExportTraceServiceRequest{
+		ResourceSpans: []*tracepb.ResourceSpans{{
+			Resource: &resourcepb.Resource{
+				Attributes: []*commonpb.KeyValue{{
+					Key:   "service.name",
+					Value: &commonpb.AnyValue{Value: &commonpb.AnyValue_StringValue{StringValue: "test-app"}},
+				}},
+			},
+			ScopeSpans: []*tracepb.ScopeSpans{{
+				Spans: []*tracepb.Span{{
+					TraceId: []byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16},
+					SpanId:  []byte{1, 1, 1, 1, 1, 1, 1, 1},
+					Name:    "GET /",
+					Kind:    tracepb.Span_SPAN_KIND_SERVER,
+				}},
+			}},
+		}},
+	}
+	traceBytes, err := proto.Marshal(traceRecord)
+	if err != nil {
+		t.Fatalf("failed to marshal trace: %v", err)
+	}
+
+	fakeSink := &fakeQueryServiceServer{tracesToReturn: [][]byte{traceBytes}}
+	pkgpb.RegisterQueryServiceServer(grpcServer, fakeSink)
+	go func() { _ = grpcServer.Serve(lis) }()
+	defer grpcServer.Stop()
+
+	s := &Server{
+		Registry: &Registry{
+			addresses: map[string]int{lis.Addr().String(): 1},
+		},
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/query", s.QueryHandler)
+
+	req := httptest.NewRequest(http.MethodPost, "/query", bytes.NewBufferString(`{"query":"type=traces"}`))
+	rr := httptest.NewRecorder()
+	mux.ServeHTTP(rr, req)
+
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected HTTP 200, got %d. Body: %s", rr.Code, rr.Body.String())
+	}
+
+	var resp QueryResponse
+	if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("failed to unmarshal response: %v", err)
+	}
+	if len(resp.Results) != 1 {
+		t.Fatalf("expected 1 trace result, got %d", len(resp.Results))
+	}
+
+	var decoded coltracepb.ExportTraceServiceRequest
+	if err := protojson.Unmarshal(resp.Results[0], &decoded); err != nil {
+		t.Fatalf("failed to unmarshal OTLP trace JSON (body=%s): %v", string(resp.Results[0]), err)
+	}
+	if len(decoded.ResourceSpans) != 1 || len(decoded.ResourceSpans[0].ScopeSpans) != 1 || len(decoded.ResourceSpans[0].ScopeSpans[0].Spans) != 1 {
+		t.Fatalf("unexpected decoded trace structure: %+v", &decoded)
+	}
+	if got := decoded.ResourceSpans[0].ScopeSpans[0].Spans[0].Name; got != "GET /" {
+		t.Errorf("expected span name 'GET /', got %q", got)
 	}
 }

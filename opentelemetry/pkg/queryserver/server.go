@@ -104,6 +104,12 @@ func (s *Server) RegisterHandlers(mux *http.ServeMux) {
 	mux.Handle("/ui/", http.StripPrefix("/ui/", http.FileServer(http.FS(subFS))))
 }
 
+type sinkQueryResults struct {
+	metrics [][]byte
+	logs    [][]byte
+	traces  [][]byte
+}
+
 func (s *Server) QueryHandler(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -119,7 +125,7 @@ func (s *Server) QueryHandler(w http.ResponseWriter, r *http.Request) {
 	addresses := s.Registry.GetAddresses()
 	var wg sync.WaitGroup
 	var mu sync.Mutex
-	var allResults [][]byte
+	var allResults sinkQueryResults
 
 	for _, sinkAddr := range addresses {
 		wg.Add(1)
@@ -131,34 +137,29 @@ func (s *Server) QueryHandler(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			mu.Lock()
-			allResults = append(allResults, results...)
+			allResults.metrics = append(allResults.metrics, results.metrics...)
+			allResults.logs = append(allResults.logs, results.logs...)
+			allResults.traces = append(allResults.traces, results.traces...)
 			mu.Unlock()
 		}(sinkAddr)
 	}
 	wg.Wait()
 
 	var rawResults []json.RawMessage
-	for _, raw := range allResults {
-		var msg proto.Message
-		var mLog collogspb.ExportLogsServiceRequest
-		var mMetric colmetricspb.ExportMetricsServiceRequest
-		var mTrace coltracepb.ExportTraceServiceRequest
-
-		if err := proto.Unmarshal(raw, &mLog); err == nil && len(mLog.ResourceLogs) > 0 {
-			msg = &mLog
-		} else if err := proto.Unmarshal(raw, &mMetric); err == nil && len(mMetric.ResourceMetrics) > 0 {
-			msg = &mMetric
-		} else if err := proto.Unmarshal(raw, &mTrace); err == nil && len(mTrace.ResourceSpans) > 0 {
-			msg = &mTrace
-		} else {
-			continue
-		}
-
-		b, err := protojson.Marshal(msg)
-		if err == nil {
-			rawResults = append(rawResults, json.RawMessage(b))
+	appendMarshaled := func(items [][]byte, newMsg func() proto.Message) {
+		for _, raw := range items {
+			msg := newMsg()
+			if err := proto.Unmarshal(raw, msg); err != nil {
+				continue
+			}
+			if b, err := protojson.Marshal(msg); err == nil {
+				rawResults = append(rawResults, json.RawMessage(b))
+			}
 		}
 	}
+	appendMarshaled(allResults.logs, func() proto.Message { return &collogspb.ExportLogsServiceRequest{} })
+	appendMarshaled(allResults.metrics, func() proto.Message { return &colmetricspb.ExportMetricsServiceRequest{} })
+	appendMarshaled(allResults.traces, func() proto.Message { return &coltracepb.ExportTraceServiceRequest{} })
 
 	log.Printf("Query response for %q: %d results", qreq.Query, len(rawResults))
 	resp := QueryResponse{Results: rawResults}
@@ -167,31 +168,31 @@ func (s *Server) QueryHandler(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func querySink(ctx context.Context, addr string, qreq QueryRequest) ([][]byte, error) {
+func querySink(ctx context.Context, addr string, qreq QueryRequest) (sinkQueryResults, error) {
 	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithStatsHandler(otelgrpc.NewClientHandler()))
 	if err != nil {
-		return nil, err
+		return sinkQueryResults{}, err
 	}
 	defer conn.Close()
 
 	client := pkgpb.NewQueryServiceClient(conn)
 	stream, err := client.Query(ctx, &pkgpb.QueryRequest{Query: qreq.Query})
 	if err != nil {
-		return nil, err
+		return sinkQueryResults{}, err
 	}
 
-	var results [][]byte
+	var results sinkQueryResults
 	for {
 		res, err := stream.Recv()
 		if err == io.EOF {
 			break
 		}
 		if err != nil {
-			return nil, err
+			return sinkQueryResults{}, err
 		}
-		results = append(results, res.Metrics...)
-		results = append(results, res.Logs...)
-		results = append(results, res.Traces...)
+		results.metrics = append(results.metrics, res.Metrics...)
+		results.logs = append(results.logs, res.Logs...)
+		results.traces = append(results.traces, res.Traces...)
 	}
 	return results, nil
 }
@@ -508,7 +509,7 @@ func (s *Server) ApisHandler(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 				mu.Lock()
-				allResults = append(allResults, results...)
+				allResults = append(allResults, results.metrics...)
 				mu.Unlock()
 			}(sinkAddr)
 		}
@@ -630,8 +631,35 @@ func (s *Server) ApisHandler(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) Query(req *pkgpb.FrontendQueryRequest, stream grpc.ServerStreamingServer[pkgpb.FrontendQueryResponse]) error {
 	ctx := stream.Context()
-	// 1. Fetch ALL data from all sinks. We send an empty query string.
-	qreq := QueryRequest{Query: ""}
+
+	// 1. Prepare CEL environments and signal type filter
+	var envOpts []cel.EnvOption
+	envOpts = append(envOpts, cel.Types(
+		&collogspb.ExportLogsServiceRequest{},
+		&colmetricspb.ExportMetricsServiceRequest{},
+		&coltracepb.ExportTraceServiceRequest{},
+	))
+
+	var varName, queryType string
+	switch req.Table {
+	case pkgpb.Table_LOGS:
+		varName = "log"
+		queryType = "type=logs"
+		envOpts = append(envOpts, cel.Variable(varName, cel.ObjectType("opentelemetry.proto.collector.logs.v1.ExportLogsServiceRequest")))
+	case pkgpb.Table_TRACES:
+		varName = "trace"
+		queryType = "type=traces"
+		envOpts = append(envOpts, cel.Variable(varName, cel.ObjectType("opentelemetry.proto.collector.trace.v1.ExportTraceServiceRequest")))
+	case pkgpb.Table_METRICS:
+		varName = "metric"
+		queryType = "type=metrics"
+		envOpts = append(envOpts, cel.Variable(varName, cel.ObjectType("opentelemetry.proto.collector.metrics.v1.ExportMetricsServiceRequest")))
+	default:
+		return fmt.Errorf("unsupported table type: %v", req.Table)
+	}
+
+	// 2. Fetch matching data from all sinks
+	qreq := QueryRequest{Query: queryType}
 	addresses := s.Registry.GetAddresses()
 
 	var wg sync.WaitGroup
@@ -648,34 +676,18 @@ func (s *Server) Query(req *pkgpb.FrontendQueryRequest, stream grpc.ServerStream
 				return
 			}
 			mu.Lock()
-			allResults = append(allResults, results...)
+			switch req.Table {
+			case pkgpb.Table_LOGS:
+				allResults = append(allResults, results.logs...)
+			case pkgpb.Table_TRACES:
+				allResults = append(allResults, results.traces...)
+			case pkgpb.Table_METRICS:
+				allResults = append(allResults, results.metrics...)
+			}
 			mu.Unlock()
 		}(sinkAddr)
 	}
 	wg.Wait()
-
-	// 2. Prepare CEL environments
-	var envOpts []cel.EnvOption
-	envOpts = append(envOpts, cel.Types(
-		&collogspb.ExportLogsServiceRequest{},
-		&colmetricspb.ExportMetricsServiceRequest{},
-		&coltracepb.ExportTraceServiceRequest{},
-	))
-
-	var varName string
-	switch req.Table {
-	case pkgpb.Table_LOGS:
-		varName = "log"
-		envOpts = append(envOpts, cel.Variable(varName, cel.ObjectType("opentelemetry.proto.collector.logs.v1.ExportLogsServiceRequest")))
-	case pkgpb.Table_TRACES:
-		varName = "trace"
-		envOpts = append(envOpts, cel.Variable(varName, cel.ObjectType("opentelemetry.proto.collector.trace.v1.ExportTraceServiceRequest")))
-	case pkgpb.Table_METRICS:
-		varName = "metric"
-		envOpts = append(envOpts, cel.Variable(varName, cel.ObjectType("opentelemetry.proto.collector.metrics.v1.ExportMetricsServiceRequest")))
-	default:
-		return fmt.Errorf("unsupported table type: %v", req.Table)
-	}
 
 	env, err := cel.NewEnv(envOpts...)
 	if err != nil {
