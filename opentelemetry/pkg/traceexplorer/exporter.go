@@ -246,52 +246,54 @@ type otlpAnyValue struct {
 	} `json:"kvlistValue"`
 }
 
+type otlpDoc struct {
+	ResourceSpans []struct {
+		Resource struct {
+			Attributes []otlpKV `json:"attributes"`
+		} `json:"resource"`
+		ScopeSpans []struct {
+			Scope struct {
+				Name string `json:"name"`
+			} `json:"scope"`
+			Spans []otlpSpan `json:"spans"`
+		} `json:"scopeSpans"`
+	} `json:"resourceSpans"`
+}
+
+type otlpSpan struct {
+	TraceID           string          `json:"traceId"`
+	SpanID            string          `json:"spanId"`
+	ParentSpanID      string          `json:"parentSpanId"`
+	Name              string          `json:"name"`
+	Kind              json.RawMessage `json:"kind"`
+	StartTimeUnixNano json.RawMessage `json:"startTimeUnixNano"`
+	EndTimeUnixNano   json.RawMessage `json:"endTimeUnixNano"`
+	Attributes        []otlpKV        `json:"attributes"`
+	Events            []otlpEvent     `json:"events"`
+	Status            struct {
+		Code    json.RawMessage `json:"code"`
+		Message string          `json:"message"`
+	} `json:"status"`
+}
+
+type otlpEvent struct {
+	TimeUnixNano json.RawMessage `json:"timeUnixNano"`
+	Name         string          `json:"name"`
+	Attributes   []otlpKV        `json:"attributes"`
+}
+
 // ParseOTLPJSON parses one or more OTLP/JSON ExportTraceServiceRequest documents into a normalized Bundle.
 func ParseOTLPJSON(data []byte) (*Bundle, error) {
-	type otlpDoc struct {
-		ResourceSpans []struct {
-			Resource struct {
-				Attributes []otlpKV `json:"attributes"`
-			} `json:"resource"`
-			ScopeSpans []struct {
-				Scope struct {
-					Name string `json:"name"`
-				} `json:"scope"`
-				Spans []struct {
-					TraceID           string          `json:"traceId"`
-					SpanID            string          `json:"spanId"`
-					ParentSpanID      string          `json:"parentSpanId"`
-					Name              string          `json:"name"`
-					Kind              json.RawMessage `json:"kind"`
-					StartTimeUnixNano json.RawMessage `json:"startTimeUnixNano"`
-					EndTimeUnixNano   json.RawMessage `json:"endTimeUnixNano"`
-					Attributes        []otlpKV        `json:"attributes"`
-					Events            []struct {
-						TimeUnixNano json.RawMessage `json:"timeUnixNano"`
-						Name         string          `json:"name"`
-						Attributes   []otlpKV        `json:"attributes"`
-					} `json:"events"`
-					Status struct {
-						Code    json.RawMessage `json:"code"`
-						Message string          `json:"message"`
-					} `json:"status"`
-				} `json:"spans"`
-			} `json:"scopeSpans"`
-		} `json:"resourceSpans"`
+	docs, err := decodeOTLPDocs(data)
+	if err != nil {
+		return nil, err
 	}
 
-	dec := json.NewDecoder(bytes.NewReader(data))
 	byTrace := make(map[string][]Span)
 	seenSpans := make(map[string]struct{})
 	allServices := make(map[string]struct{})
 
-	for {
-		var doc otlpDoc
-		if err := dec.Decode(&doc); errors.Is(err, io.EOF) {
-			break
-		} else if err != nil {
-			return nil, fmt.Errorf("decode OTLP trace JSON: %w", err)
-		}
+	for _, doc := range docs {
 		for _, rs := range doc.ResourceSpans {
 			resAttrs, err := decodeAttrs(rs.Resource.Attributes)
 			if err != nil {
@@ -303,71 +305,36 @@ func ParseOTLPJSON(data []byte) (*Bundle, error) {
 			}
 			for _, ss := range rs.ScopeSpans {
 				for _, sp := range ss.Spans {
-					traceID, err := normalizeID(sp.TraceID)
+					span, err := convertOTLPSpan(sp, svc, ss.Scope.Name, resAttrs)
 					if err != nil {
-						return nil, fmt.Errorf("invalid traceId: %w", err)
+						return nil, err
 					}
-					spanID, err := normalizeID(sp.SpanID)
-					if err != nil {
-						return nil, fmt.Errorf("invalid spanId: %w", err)
-					}
-					parentID, err := normalizeID(sp.ParentSpanID)
-					if err != nil {
-						return nil, fmt.Errorf("invalid parentSpanId: %w", err)
-					}
-					if traceID == "" || spanID == "" {
+					if span.TraceID == "" || span.SpanID == "" {
 						continue
 					}
-					key := traceID + ":" + spanID
+					key := span.TraceID + ":" + span.SpanID
 					if _, dup := seenSpans[key]; dup {
 						continue
 					}
-					startNano, err := parseInt64JSON(sp.StartTimeUnixNano)
-					if err != nil {
-						return nil, fmt.Errorf("invalid startTimeUnixNano: %w", err)
-					}
-					endNano, err := parseInt64JSON(sp.EndTimeUnixNano)
-					if err != nil {
-						return nil, fmt.Errorf("invalid endTimeUnixNano: %w", err)
-					}
-					kind, err := normalizeEnum(sp.Kind, "SPAN_KIND_", []string{"UNSPECIFIED", "INTERNAL", "SERVER", "CLIENT", "PRODUCER", "CONSUMER"})
-					if err != nil {
-						return nil, fmt.Errorf("invalid span kind: %w", err)
-					}
-					status, err := normalizeEnum(sp.Status.Code, "STATUS_CODE_", []string{"UNSET", "OK", "ERROR"})
-					if err != nil {
-						return nil, fmt.Errorf("invalid span status: %w", err)
-					}
-					attrs, err := decodeAttrs(sp.Attributes)
-					if err != nil {
-						return nil, fmt.Errorf("decode span attributes: %w", err)
-					}
-					var events []SpanEvent
-					for _, ev := range sp.Events {
-						ts, err := parseInt64JSON(ev.TimeUnixNano)
-						if err != nil {
-							return nil, fmt.Errorf("invalid event timeUnixNano: %w", err)
-						}
-						evAttrs, err := decodeAttrs(ev.Attributes)
-						if err != nil {
-							return nil, fmt.Errorf("decode event attributes: %w", err)
-						}
-						events = append(events, SpanEvent{TimeNano: ts, Name: ev.Name, Attributes: evAttrs})
-					}
 					seenSpans[key] = struct{}{}
 					allServices[svc] = struct{}{}
-					byTrace[traceID] = append(byTrace[traceID], Span{
-						TraceID: traceID, SpanID: spanID, ParentSpanID: parentID,
-						Service: svc, Name: sp.Name, Kind: kind,
-						StartTimeNano: startNano, EndTimeNano: endNano, DurationMs: nanoMs(startNano, endNano),
-						Status: status, StatusMessage: sp.Status.Message, Scope: ss.Scope.Name,
-						Attributes: attrs, ResourceAttributes: resAttrs, Events: events,
-					})
+					byTrace[span.TraceID] = append(byTrace[span.TraceID], span)
 				}
 			}
 		}
 	}
 
+	traces, totalSpans := buildTraces(byTrace)
+	return &Bundle{
+		SchemaVersion: "v1",
+		TraceCount:    len(traces),
+		SpanCount:     totalSpans,
+		Services:      slices.Sorted(maps.Keys(allServices)),
+		Traces:        traces,
+	}, nil
+}
+
+func buildTraces(byTrace map[string][]Span) ([]Trace, int) {
 	traces := make([]Trace, 0, len(byTrace))
 	totalSpans := 0
 	for traceID, spans := range byTrace {
@@ -380,56 +347,125 @@ func ParseOTLPJSON(data []byte) (*Bundle, error) {
 	slices.SortFunc(traces, func(a, b Trace) int {
 		return cmp.Or(cmp.Compare(b.StartTimeNano, a.StartTimeNano), cmp.Compare(a.TraceID, b.TraceID))
 	})
+	return traces, totalSpans
+}
 
-	return &Bundle{
-		SchemaVersion: "v1",
-		TraceCount:    len(traces),
-		SpanCount:     totalSpans,
-		Services:      slices.Sorted(maps.Keys(allServices)),
-		Traces:        traces,
+func decodeOTLPDocs(data []byte) ([]otlpDoc, error) {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	var docs []otlpDoc
+	for {
+		var doc otlpDoc
+		if err := dec.Decode(&doc); errors.Is(err, io.EOF) {
+			return docs, nil
+		} else if err != nil {
+			return nil, fmt.Errorf("decode OTLP trace JSON: %w", err)
+		}
+		docs = append(docs, doc)
+	}
+}
+
+func convertOTLPSpan(sp otlpSpan, svc, scope string, resAttrs map[string]any) (Span, error) {
+	traceID, err := normalizeID(sp.TraceID)
+	if err != nil {
+		return Span{}, fmt.Errorf("invalid traceId: %w", err)
+	}
+	spanID, err := normalizeID(sp.SpanID)
+	if err != nil {
+		return Span{}, fmt.Errorf("invalid spanId: %w", err)
+	}
+	parentID, err := normalizeID(sp.ParentSpanID)
+	if err != nil {
+		return Span{}, fmt.Errorf("invalid parentSpanId: %w", err)
+	}
+	if traceID == "" || spanID == "" {
+		return Span{}, nil
+	}
+	startNano, err := parseInt64JSON(sp.StartTimeUnixNano)
+	if err != nil {
+		return Span{}, fmt.Errorf("invalid startTimeUnixNano: %w", err)
+	}
+	endNano, err := parseInt64JSON(sp.EndTimeUnixNano)
+	if err != nil {
+		return Span{}, fmt.Errorf("invalid endTimeUnixNano: %w", err)
+	}
+	kind, err := normalizeEnum(sp.Kind, "SPAN_KIND_", []string{"UNSPECIFIED", "INTERNAL", "SERVER", "CLIENT", "PRODUCER", "CONSUMER"})
+	if err != nil {
+		return Span{}, fmt.Errorf("invalid span kind: %w", err)
+	}
+	status, err := normalizeEnum(sp.Status.Code, "STATUS_CODE_", []string{"UNSET", "OK", "ERROR"})
+	if err != nil {
+		return Span{}, fmt.Errorf("invalid span status: %w", err)
+	}
+	attrs, err := decodeAttrs(sp.Attributes)
+	if err != nil {
+		return Span{}, fmt.Errorf("decode span attributes: %w", err)
+	}
+	events, err := decodeEvents(sp.Events)
+	if err != nil {
+		return Span{}, err
+	}
+	return Span{
+		TraceID: traceID, SpanID: spanID, ParentSpanID: parentID,
+		Service: svc, Name: sp.Name, Kind: kind,
+		StartTimeNano: startNano, EndTimeNano: endNano, DurationMs: nanoMs(startNano, endNano),
+		Status: status, StatusMessage: sp.Status.Message, Scope: scope,
+		Attributes: attrs, ResourceAttributes: resAttrs, Events: events,
 	}, nil
+}
+
+func decodeEvents(raw []otlpEvent) ([]SpanEvent, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	events := make([]SpanEvent, 0, len(raw))
+	for _, ev := range raw {
+		ts, err := parseInt64JSON(ev.TimeUnixNano)
+		if err != nil {
+			return nil, fmt.Errorf("invalid event timeUnixNano: %w", err)
+		}
+		evAttrs, err := decodeAttrs(ev.Attributes)
+		if err != nil {
+			return nil, fmt.Errorf("decode event attributes: %w", err)
+		}
+		events = append(events, SpanEvent{TimeNano: ts, Name: ev.Name, Attributes: evAttrs})
+	}
+	return events, nil
 }
 
 // BuildAnalyses computes the canned service, latency, and error summaries for a Bundle.
 func BuildAnalyses(bundle *Bundle) *Analyses {
-	type agg struct {
-		spans, errors int
-		traces        map[string]struct{}
-		durs          []float64
-		sampleMsg     string
+	return &Analyses{
+		Services: buildServiceSummary(bundle),
+		Latency:  buildLatencySummary(bundle),
+		Errors:   buildErrorSummary(bundle),
 	}
-	svcAgg := make(map[string]*agg)
-	opAgg := make(map[[2]string]*agg)
-	buckets := []LatencyBucket{
-		{Label: "< 1ms", MinMs: 0, MaxMs: 1},
-		{Label: "1-5ms", MinMs: 1, MaxMs: 5},
-		{Label: "5-25ms", MinMs: 5, MaxMs: 25},
-		{Label: "25-100ms", MinMs: 25, MaxMs: 100},
-		{Label: "100-500ms", MinMs: 100, MaxMs: 500},
-		{Label: ">= 500ms", MinMs: 500},
-	}
+}
 
-	traceDurs := make([]float64, 0, len(bundle.Traces))
-	slowest := make([]TraceRef, 0, len(bundle.Traces))
-	errTraces := make([]TraceRef, 0)
+type spanAgg struct {
+	spans, errors int
+	traces        map[string]struct{}
+	durs          []float64
+}
+
+func (a *spanAgg) toStats(svc, op string) OperationStats {
+	slices.Sort(a.durs)
+	return OperationStats{
+		Service: svc, Operation: op, SpanCount: a.spans, TraceCount: len(a.traces),
+		ErrorCount: a.errors, ErrorRate: round3(float64(a.errors) / float64(a.spans)),
+		AvgDurationMs: avg(a.durs), P95DurationMs: pct(a.durs, 0.95), MaxDurationMs: a.durs[len(a.durs)-1],
+	}
+}
+
+func buildServiceSummary(bundle *Bundle) ServiceSummary {
+	svcAgg := make(map[string]*spanAgg)
+	opAgg := make(map[[2]string]*spanAgg)
 	totalErrors := 0
 
 	for _, t := range bundle.Traces {
-		traceDurs = append(traceDurs, t.DurationMs)
-		for i := range buckets {
-			if t.DurationMs >= buckets[i].MinMs && (buckets[i].MaxMs == 0 || t.DurationMs < buckets[i].MaxMs) {
-				buckets[i].Count++
-				break
-			}
-		}
-		ref := TraceRef{
-			TraceID: t.TraceID, RootService: t.RootService, RootOperation: t.RootOperation,
-			DurationMs: t.DurationMs, SpanCount: t.SpanCount, HasError: t.HasError, ErrorCount: t.ErrorCount,
-		}
 		for _, s := range t.Spans {
 			sa := svcAgg[s.Service]
 			if sa == nil {
-				sa = &agg{traces: make(map[string]struct{})}
+				sa = &spanAgg{traces: make(map[string]struct{})}
 				svcAgg[s.Service] = sa
 			}
 			sa.spans++
@@ -439,7 +475,7 @@ func BuildAnalyses(bundle *Bundle) *Analyses {
 			key := [2]string{s.Service, s.Name}
 			oa := opAgg[key]
 			if oa == nil {
-				oa = &agg{}
+				oa = &spanAgg{}
 				opAgg[key] = oa
 			}
 			oa.spans++
@@ -449,50 +485,53 @@ func BuildAnalyses(bundle *Bundle) *Analyses {
 				sa.errors++
 				oa.errors++
 				totalErrors++
-				if oa.sampleMsg == "" {
-					oa.sampleMsg = s.StatusMessage
-				}
-				if ref.SampleMessage == "" {
-					ref.SampleMessage = s.StatusMessage
-				}
 			}
-		}
-		slowest = append(slowest, ref)
-		if t.HasError {
-			errTraces = append(errTraces, ref)
 		}
 	}
 
-	makeStats := func(svc, op string, a *agg) OperationStats {
-		slices.Sort(a.durs)
-		return OperationStats{
-			Service: svc, Operation: op, SpanCount: a.spans, TraceCount: len(a.traces),
-			ErrorCount: a.errors, ErrorRate: round3(float64(a.errors) / float64(a.spans)),
-			AvgDurationMs: avg(a.durs), P95DurationMs: pct(a.durs, 0.95), MaxDurationMs: a.durs[len(a.durs)-1],
-		}
-	}
 	services := make([]OperationStats, 0, len(svcAgg))
 	for svc, a := range svcAgg {
-		services = append(services, makeStats(svc, "", a))
+		services = append(services, a.toStats(svc, ""))
 	}
 	ops := make([]OperationStats, 0, len(opAgg))
-	errGroups := make([]ErrorGroup, 0)
 	for key, a := range opAgg {
-		ops = append(ops, makeStats(key[0], key[1], a))
-		if a.errors > 0 {
-			errGroups = append(errGroups, ErrorGroup{
-				Service: key[0], Operation: key[1], ErrorCount: a.errors, SampleMessage: a.sampleMsg,
-			})
-		}
+		ops = append(ops, a.toStats(key[0], key[1]))
 	}
 	sortOpStats := func(a, b OperationStats) int {
 		return cmp.Or(cmp.Compare(b.SpanCount, a.SpanCount), cmp.Compare(a.Service, b.Service), cmp.Compare(a.Operation, b.Operation))
 	}
 	slices.SortFunc(services, sortOpStats)
 	slices.SortFunc(ops, sortOpStats)
-	slices.SortFunc(errGroups, func(a, b ErrorGroup) int {
-		return cmp.Or(cmp.Compare(b.ErrorCount, a.ErrorCount), cmp.Compare(a.Service, b.Service), cmp.Compare(a.Operation, b.Operation))
-	})
+
+	return ServiceSummary{
+		TotalTraces: bundle.TraceCount, TotalSpans: bundle.SpanCount, TotalErrors: totalErrors,
+		Services: services, Operations: ops,
+	}
+}
+
+func buildLatencySummary(bundle *Bundle) LatencySummary {
+	buckets := []LatencyBucket{
+		{Label: "< 1ms", MinMs: 0, MaxMs: 1},
+		{Label: "1-5ms", MinMs: 1, MaxMs: 5},
+		{Label: "5-25ms", MinMs: 5, MaxMs: 25},
+		{Label: "25-100ms", MinMs: 25, MaxMs: 100},
+		{Label: "100-500ms", MinMs: 100, MaxMs: 500},
+		{Label: ">= 500ms", MinMs: 500},
+	}
+	traceDurs := make([]float64, 0, len(bundle.Traces))
+	slowest := make([]TraceRef, 0, len(bundle.Traces))
+
+	for _, t := range bundle.Traces {
+		traceDurs = append(traceDurs, t.DurationMs)
+		for i := range buckets {
+			if t.DurationMs >= buckets[i].MinMs && (buckets[i].MaxMs == 0 || t.DurationMs < buckets[i].MaxMs) {
+				buckets[i].Count++
+				break
+			}
+		}
+		slowest = append(slowest, traceRef(t))
+	}
+
 	slices.SortFunc(slowest, func(a, b TraceRef) int {
 		return cmp.Or(cmp.Compare(b.DurationMs, a.DurationMs), cmp.Compare(a.TraceID, b.TraceID))
 	})
@@ -506,18 +545,63 @@ func BuildAnalyses(bundle *Bundle) *Analyses {
 		lat.AvgMs, lat.MinMs, lat.MaxMs = avg(traceDurs), traceDurs[0], traceDurs[len(traceDurs)-1]
 		lat.P50Ms, lat.P90Ms, lat.P95Ms, lat.P99Ms = pct(traceDurs, 0.50), pct(traceDurs, 0.90), pct(traceDurs, 0.95), pct(traceDurs, 0.99)
 	}
-	return &Analyses{
-		Services: ServiceSummary{
-			TotalTraces: bundle.TraceCount, TotalSpans: bundle.SpanCount, TotalErrors: totalErrors,
-			Services: services, Operations: ops,
-		},
-		Latency: lat,
-		Errors: ErrorSummary{
-			ErrorTraceCount: len(errTraces), ErrorSpanCount: totalErrors,
-			TotalTraceCount: bundle.TraceCount, TotalSpanCount: bundle.SpanCount,
-			ByOperation: errGroups, ErrorTraces: errTraces,
-		},
+	return lat
+}
+
+func buildErrorSummary(bundle *Bundle) ErrorSummary {
+	byOp := make(map[[2]string]*ErrorGroup)
+	errTraces := make([]TraceRef, 0)
+	totalErrors := 0
+
+	for _, t := range bundle.Traces {
+		for _, s := range t.Spans {
+			if s.Status != "ERROR" {
+				continue
+			}
+			totalErrors++
+			key := [2]string{s.Service, s.Name}
+			g := byOp[key]
+			if g == nil {
+				g = &ErrorGroup{Service: s.Service, Operation: s.Name}
+				byOp[key] = g
+			}
+			g.ErrorCount++
+			if g.SampleMessage == "" {
+				g.SampleMessage = s.StatusMessage
+			}
+		}
+		if t.HasError {
+			errTraces = append(errTraces, traceRef(t))
+		}
 	}
+
+	errGroups := make([]ErrorGroup, 0, len(byOp))
+	for _, g := range byOp {
+		errGroups = append(errGroups, *g)
+	}
+	slices.SortFunc(errGroups, func(a, b ErrorGroup) int {
+		return cmp.Or(cmp.Compare(b.ErrorCount, a.ErrorCount), cmp.Compare(a.Service, b.Service), cmp.Compare(a.Operation, b.Operation))
+	})
+
+	return ErrorSummary{
+		ErrorTraceCount: len(errTraces), ErrorSpanCount: totalErrors,
+		TotalTraceCount: bundle.TraceCount, TotalSpanCount: bundle.SpanCount,
+		ByOperation: errGroups, ErrorTraces: errTraces,
+	}
+}
+
+func traceRef(t Trace) TraceRef {
+	ref := TraceRef{
+		TraceID: t.TraceID, RootService: t.RootService, RootOperation: t.RootOperation,
+		DurationMs: t.DurationMs, SpanCount: t.SpanCount, HasError: t.HasError, ErrorCount: t.ErrorCount,
+	}
+	for _, s := range t.Spans {
+		if s.Status == "ERROR" && s.StatusMessage != "" {
+			ref.SampleMessage = s.StatusMessage
+			break
+		}
+	}
+	return ref
 }
 
 func buildTrace(traceID string, spans []Span) Trace {
