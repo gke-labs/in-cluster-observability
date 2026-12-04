@@ -662,6 +662,57 @@ func TestWriter_SearchLogs(t *testing.T) {
 	}
 }
 
+func TestWriter_QueryTypeFilter(t *testing.T) {
+	tmpDir := t.TempDir()
+	writer, err := NewWriter(tmpDir, "", 0)
+	if err != nil {
+		t.Fatalf("failed to create writer: %v", err)
+	}
+	defer writer.Close()
+
+	ctx := t.Context()
+	logReq := makeLogRequest(time.Now().UnixNano(), "hello log", "INFO", map[string]string{"service.name": "test-app"}, nil)
+	if err := writer.WriteObject(ctx, logReq); err != nil {
+		t.Fatalf("WriteObject(log) failed: %v", err)
+	}
+	traceReq := &coltracepb.ExportTraceServiceRequest{
+		ResourceSpans: []*tracepb.ResourceSpans{{
+			ScopeSpans: []*tracepb.ScopeSpans{{
+				Spans: []*tracepb.Span{{
+					TraceId: []byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16},
+					SpanId:  []byte{1, 1, 1, 1, 1, 1, 1, 1},
+					Name:    "GET /",
+				}},
+			}},
+		}},
+	}
+	if err := writer.WriteObject(ctx, traceReq); err != nil {
+		t.Fatalf("WriteObject(trace) failed: %v", err)
+	}
+
+	traceResults, err := writer.Query(ctx, "type=traces")
+	if err != nil {
+		t.Fatalf("Query(type=traces) failed: %v", err)
+	}
+	if len(traceResults) != 1 {
+		t.Fatalf("expected 1 trace result, got %d", len(traceResults))
+	}
+	if _, ok := traceResults[0].(*coltracepb.ExportTraceServiceRequest); !ok {
+		t.Fatalf("expected ExportTraceServiceRequest, got %T", traceResults[0])
+	}
+
+	logResults, err := writer.Query(ctx, "type=logs")
+	if err != nil {
+		t.Fatalf("Query(type=logs) failed: %v", err)
+	}
+	if len(logResults) != 1 {
+		t.Fatalf("expected 1 log result, got %d", len(logResults))
+	}
+	if _, ok := logResults[0].(*collogspb.ExportLogsServiceRequest); !ok {
+		t.Fatalf("expected ExportLogsServiceRequest, got %T", logResults[0])
+	}
+}
+
 func makeLogRequest(timestampNano int64, body string, severity string, resourceAttrs map[string]string, logAttrs map[string]string) *collogspb.ExportLogsServiceRequest {
 	var rattrs []*commonpb.KeyValue
 	for k, v := range resourceAttrs {

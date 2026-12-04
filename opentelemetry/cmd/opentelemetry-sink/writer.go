@@ -458,6 +458,7 @@ func (w *Writer) Query(ctx context.Context, query string) ([]proto.Message, erro
 	targetMetric := filters["metric"]
 	targetNamespace := filters["namespace"]
 	targetPod := filters["pod"]
+	targetType := filters["type"]
 	latestOnly := filters["latest_only"] == "true"
 
 	// Flush current shard so we can read from it
@@ -556,6 +557,10 @@ func (w *Writer) Query(ctx context.Context, query string) ([]proto.Message, erro
 
 				typeName, ok := typeByCode[typeCode]
 				if !ok {
+					continue
+				}
+
+				if !matchesTypeFilter(typeName, targetType) {
 					continue
 				}
 
@@ -658,6 +663,21 @@ func matchesMetricName(rm *metricspb.ResourceMetrics, targetMetric string) bool 
 		}
 	}
 	return false
+}
+
+func matchesTypeFilter(typeName, targetType string) bool {
+	switch targetType {
+	case "":
+		return true
+	case "traces":
+		return typeName == "opentelemetry.proto.collector.trace.v1.ExportTraceServiceRequest"
+	case "metrics":
+		return typeName == "opentelemetry.proto.collector.metrics.v1.ExportMetricsServiceRequest"
+	case "logs":
+		return typeName == "opentelemetry.proto.collector.logs.v1.ExportLogsServiceRequest"
+	default:
+		return false
+	}
 }
 
 func createMessage(typeName string) (proto.Message, error) {

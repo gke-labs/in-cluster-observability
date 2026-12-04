@@ -231,4 +231,22 @@ func TestOpenTelemetryHPA(t *testing.T) {
 		}
 		t.Logf("Successfully verified namespace structured search: got %d logs", len(results2))
 	}
+
+	// Verify OTLP traces were captured from test-client and test-app with W3C TraceContext propagation,
+	// and write them as an OTLP JSON artifact under $ARTIFACTS/otel-e2e/traces.json.
+	tracesURL := fmt.Sprintf("https://127.0.0.1:%d/query", localPort)
+	capturedTraces, traceStats, traceErr := pollTraces(client, tracesURL, 1*time.Minute)
+	if len(capturedTraces) > 0 {
+		tracesJSON, err := formatTracesArtifact(capturedTraces, maxSavedTraces)
+		if err != nil {
+			t.Errorf("failed to format traces artifact: %v", err)
+		} else {
+			h.saveArtifact("traces.json", string(tracesJSON))
+			t.Logf("Saved traces artifact (%d bytes): %d total traces, %d total spans, services=%v, linked client->server traces=%d",
+				len(tracesJSON), traceStats.TotalTraces, traceStats.TotalSpans, traceStats.ServiceSpanCounts, traceStats.LinkedClientServerTraces)
+		}
+	}
+	if traceErr != nil {
+		t.Fatalf("trace verification failed: %v", traceErr)
+	}
 }
