@@ -80,6 +80,15 @@ spec:
         - "http://test-app:8080"
         - "-qps"
         - "100"
+        env:
+        - name: POD_NAME
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.name
+        - name: POD_NAMESPACE
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.namespace
 ---
 # HPA for Test Application
 apiVersion: autoscaling/v2
