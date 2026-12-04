@@ -17,6 +17,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"flag"
 	"fmt"
 	"io"
 	"log"
@@ -27,6 +28,7 @@ import (
 	"time"
 
 	"github.com/gke-labs/in-cluster-observability/opentelemetry/pkg/pb"
+	"github.com/gke-labs/in-cluster-observability/opentelemetry/pkg/traceexplorer"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 
@@ -38,9 +40,34 @@ import (
 	"k8s.io/client-go/transport/spdy"
 )
 
+func runExportTraces(args []string) error {
+	fs := flag.NewFlagSet("export-traces", flag.ContinueOnError)
+	input := fs.String("input", "", "path to captured OTLP/JSON traces file (e.g. traces.json)")
+	output := fs.String("output", "", "output directory for the static trace explorer bundle")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *input == "" || *output == "" {
+		return fmt.Errorf("both --input and --output are required")
+	}
+	bundle, _, err := traceexplorer.ExportFile(*input, *output)
+	if err != nil {
+		return err
+	}
+	log.Printf("Exported %d traces (%d spans) to %s", bundle.TraceCount, bundle.SpanCount, *output)
+	return nil
+}
+
 func main() {
 	if len(os.Args) < 2 {
-		log.Fatalf("Usage: %s <logs|traces|metrics> [filter1] [filter2] ...", os.Args[0])
+		log.Fatalf("Usage: %s <logs|traces|metrics|export-traces> ...", os.Args[0])
+	}
+
+	if os.Args[1] == "export-traces" {
+		if err := runExportTraces(os.Args[2:]); err != nil {
+			log.Fatalf("export-traces failed: %v", err)
+		}
+		return
 	}
 
 	tableName := strings.ToUpper(os.Args[1])
