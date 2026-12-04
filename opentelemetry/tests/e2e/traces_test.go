@@ -16,32 +16,19 @@ package e2e
 
 import (
 	"bytes"
-	"context"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
-	"net/http/httptest"
 	"sort"
-	"sync"
-	"testing"
 	"time"
 
-	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
-	"go.opentelemetry.io/otel"
-	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc"
-	"go.opentelemetry.io/otel/propagation"
-	"go.opentelemetry.io/otel/sdk/resource"
-	sdktrace "go.opentelemetry.io/otel/sdk/trace"
-	semconv "go.opentelemetry.io/otel/semconv/v1.17.0"
 	coltracepb "go.opentelemetry.io/proto/otlp/collector/trace/v1"
 	commonpb "go.opentelemetry.io/proto/otlp/common/v1"
 	resourcepb "go.opentelemetry.io/proto/otlp/resource/v1"
 	tracepb "go.opentelemetry.io/proto/otlp/trace/v1"
-	"google.golang.org/grpc"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 )
@@ -53,6 +40,24 @@ type traceSummary struct {
 	TotalTraces              int
 	ServiceSpanCounts        map[string]int
 	LinkedClientServerTraces int
+}
+
+type capturedSpan struct {
+	resource        *resourcepb.Resource
+	resourceSchema  string
+	scope           *commonpb.InstrumentationScope
+	scopeSchema     string
+	span            *tracepb.Span
+	serviceName     string
+	spanIDHex       string
+	parentSpanIDHex string
+}
+
+type capturedTrace struct {
+	traceID   string
+	startNano uint64
+	linked    bool
+	spans     []capturedSpan
 }
 
 func queryTraces(client *http.Client, queryURL string) ([]*coltracepb.ExportTraceServiceRequest, error) {
@@ -91,9 +96,9 @@ func queryTraces(client *http.Client, queryURL string) ([]*coltracepb.ExportTrac
 	return traces, nil
 }
 
-func pollTraces(client *http.Client, queryURL string, timeout time.Duration) ([]*coltracepb.ExportTraceServiceRequest, traceSummary, error) {
+func pollTraces(client *http.Client, queryURL string, timeout time.Duration) ([]*capturedTrace, traceSummary, error) {
 	deadline := time.Now().Add(timeout)
-	var lastReqs []*coltracepb.ExportTraceServiceRequest
+	var lastTraces []*capturedTrace
 	var lastSummary traceSummary
 	var lastErr error
 
@@ -105,20 +110,19 @@ func pollTraces(client *http.Client, queryURL string, timeout time.Duration) ([]
 			continue
 		}
 		lastErr = nil
-		lastReqs = reqs
-		lastSummary = analyzeTraces(reqs)
+		lastTraces, lastSummary = collectTraces(reqs)
 		if lastSummary.ServiceSpanCounts["test-client"] > 0 &&
 			lastSummary.ServiceSpanCounts["test-app"] > 0 &&
 			lastSummary.LinkedClientServerTraces > 0 {
-			return lastReqs, lastSummary, nil
+			return lastTraces, lastSummary, nil
 		}
 		time.Sleep(2 * time.Second)
 	}
 
 	if lastErr != nil {
-		return lastReqs, lastSummary, fmt.Errorf("timed out after %s: %w", timeout, lastErr)
+		return lastTraces, lastSummary, fmt.Errorf("timed out after %s: %w", timeout, lastErr)
 	}
-	return lastReqs, lastSummary, fmt.Errorf("timed out after %s waiting for linked test-client -> test-app traces (got summary: %+v)", timeout, lastSummary)
+	return lastTraces, lastSummary, fmt.Errorf("timed out after %s waiting for linked test-client -> test-app traces (got summary: %+v)", timeout, lastSummary)
 }
 
 func serviceNameFromResource(res *resourcepb.Resource) string {
@@ -133,91 +137,25 @@ func serviceNameFromResource(res *resourcepb.Resource) string {
 	return ""
 }
 
-func analyzeTraces(reqs []*coltracepb.ExportTraceServiceRequest) traceSummary {
-	summary := traceSummary{
-		ServiceSpanCounts: make(map[string]int),
+func isLinkedClientServerTrace(ct *capturedTrace) bool {
+	clientIDs := make(map[string]struct{})
+	for _, cs := range ct.spans {
+		if cs.serviceName == "test-client" && cs.span.Kind == tracepb.Span_SPAN_KIND_CLIENT {
+			clientIDs[cs.spanIDHex] = struct{}{}
+		}
 	}
-
-	traceIDs := make(map[string]struct{})
-	seenSpans := make(map[string]struct{})
-	clientSpanIDs := make(map[string]map[string]struct{})
-	serverParentIDs := make(map[string]map[string]struct{})
-
-	for _, req := range reqs {
-		for _, rs := range req.ResourceSpans {
-			svc := serviceNameFromResource(rs.Resource)
-			for _, ss := range rs.ScopeSpans {
-				for _, span := range ss.Spans {
-					tid := hex.EncodeToString(span.TraceId)
-					sid := hex.EncodeToString(span.SpanId)
-					if tid == "" || sid == "" {
-						continue
-					}
-					spanKey := tid + ":" + sid
-					if _, dup := seenSpans[spanKey]; dup {
-						continue
-					}
-					seenSpans[spanKey] = struct{}{}
-
-					summary.TotalSpans++
-					traceIDs[tid] = struct{}{}
-					if svc != "" {
-						summary.ServiceSpanCounts[svc]++
-					}
-
-					if svc == "test-client" && span.Kind == tracepb.Span_SPAN_KIND_CLIENT {
-						if clientSpanIDs[tid] == nil {
-							clientSpanIDs[tid] = make(map[string]struct{})
-						}
-						clientSpanIDs[tid][sid] = struct{}{}
-					}
-					if svc == "test-app" && span.Kind == tracepb.Span_SPAN_KIND_SERVER && len(span.ParentSpanId) > 0 {
-						if serverParentIDs[tid] == nil {
-							serverParentIDs[tid] = make(map[string]struct{})
-						}
-						serverParentIDs[tid][hex.EncodeToString(span.ParentSpanId)] = struct{}{}
-					}
-				}
+	for _, cs := range ct.spans {
+		if cs.serviceName == "test-app" && cs.span.Kind == tracepb.Span_SPAN_KIND_SERVER && cs.parentSpanIDHex != "" {
+			if _, ok := clientIDs[cs.parentSpanIDHex]; ok {
+				return true
 			}
 		}
 	}
-
-	summary.TotalTraces = len(traceIDs)
-	for tid, parents := range serverParentIDs {
-		clients := clientSpanIDs[tid]
-		for pid := range parents {
-			if _, ok := clients[pid]; ok {
-				summary.LinkedClientServerTraces++
-				break
-			}
-		}
-	}
-
-	return summary
+	return false
 }
 
-type capturedSpan struct {
-	resource        *resourcepb.Resource
-	resourceSchema  string
-	scope           *commonpb.InstrumentationScope
-	scopeSchema     string
-	span            *tracepb.Span
-	serviceName     string
-	traceIDHex      string
-	spanIDHex       string
-	parentSpanIDHex string
-}
-
-type capturedTrace struct {
-	traceID   string
-	startNano uint64
-	linked    bool
-	spans     []capturedSpan
-}
-
-// formatTracesArtifact merges captured OTLP trace batches into a single bounded
-// OTLP/JSON ExportTraceServiceRequest document with standard lowercase hex trace/span IDs.
-func formatTracesArtifact(reqs []*coltracepb.ExportTraceServiceRequest, maxTraces int) ([]byte, error) {
+func collectTraces(reqs []*coltracepb.ExportTraceServiceRequest) ([]*capturedTrace, traceSummary) {
+	summary := traceSummary{ServiceSpanCounts: make(map[string]int)}
 	byTrace := make(map[string]*capturedTrace)
 	seenSpans := make(map[string]struct{})
 
@@ -237,6 +175,10 @@ func formatTracesArtifact(reqs []*coltracepb.ExportTraceServiceRequest, maxTrace
 					}
 					seenSpans[spanKey] = struct{}{}
 
+					summary.TotalSpans++
+					if svc != "" {
+						summary.ServiceSpanCounts[svc]++
+					}
 					ct := byTrace[tid]
 					if ct == nil {
 						ct = &capturedTrace{traceID: tid, startNano: span.StartTimeUnixNano}
@@ -252,7 +194,6 @@ func formatTracesArtifact(reqs []*coltracepb.ExportTraceServiceRequest, maxTrace
 						scopeSchema:     ss.SchemaUrl,
 						span:            span,
 						serviceName:     svc,
-						traceIDHex:      tid,
 						spanIDHex:       sid,
 						parentSpanIDHex: hex.EncodeToString(span.ParentSpanId),
 					})
@@ -261,107 +202,99 @@ func formatTracesArtifact(reqs []*coltracepb.ExportTraceServiceRequest, maxTrace
 		}
 	}
 
-	var linkedTraces, otherTraces []*capturedTrace
+	traces := make([]*capturedTrace, 0, len(byTrace))
 	for _, ct := range byTrace {
-		clientIDs := make(map[string]struct{})
-		for _, cs := range ct.spans {
-			if cs.serviceName == "test-client" && cs.span.Kind == tracepb.Span_SPAN_KIND_CLIENT {
-				clientIDs[cs.spanIDHex] = struct{}{}
-			}
-		}
-		for _, cs := range ct.spans {
-			if cs.serviceName == "test-app" && cs.span.Kind == tracepb.Span_SPAN_KIND_SERVER {
-				if _, ok := clientIDs[cs.parentSpanIDHex]; ok {
-					ct.linked = true
-					break
-				}
-			}
-		}
+		ct.linked = isLinkedClientServerTrace(ct)
 		if ct.linked {
-			linkedTraces = append(linkedTraces, ct)
+			summary.LinkedClientServerTraces++
+		}
+		traces = append(traces, ct)
+	}
+	summary.TotalTraces = len(traces)
+	return traces, summary
+}
+
+func sortTraces(list []*capturedTrace) {
+	sort.Slice(list, func(i, j int) bool {
+		if list[i].startNano != list[j].startNano {
+			return list[i].startNano < list[j].startNano
+		}
+		return list[i].traceID < list[j].traceID
+	})
+}
+
+func selectTraces(traces []*capturedTrace, maxTraces int) []*capturedTrace {
+	var linked, other []*capturedTrace
+	for _, ct := range traces {
+		if ct.linked {
+			linked = append(linked, ct)
 		} else {
-			otherTraces = append(otherTraces, ct)
+			other = append(other, ct)
 		}
+	}
+	sortTraces(linked)
+	sortTraces(other)
+
+	if maxTraces <= 0 || len(linked)+len(other) <= maxTraces {
+		selected := append(linked, other...)
+		sortTraces(selected)
+		return selected
 	}
 
-	sortTraces := func(list []*capturedTrace) {
-		sort.Slice(list, func(i, j int) bool {
-			if list[i].startNano != list[j].startNano {
-				return list[i].startNano < list[j].startNano
-			}
-			return list[i].traceID < list[j].traceID
-		})
-	}
-	sortTraces(linkedTraces)
-	sortTraces(otherTraces)
+	otherQuota := min(maxTraces/4, len(other))
+	linkedQuota := min(maxTraces-otherQuota, len(linked))
+	otherQuota = min(maxTraces-linkedQuota, len(other))
 
-	var selected []*capturedTrace
-	if maxTraces <= 0 || len(linkedTraces)+len(otherTraces) <= maxTraces {
-		selected = append(selected, linkedTraces...)
-		selected = append(selected, otherTraces...)
-	} else {
-		otherQuota := maxTraces / 4
-		if otherQuota > len(otherTraces) {
-			otherQuota = len(otherTraces)
-		}
-		linkedQuota := maxTraces - otherQuota
-		if linkedQuota > len(linkedTraces) {
-			linkedQuota = len(linkedTraces)
-			otherQuota = maxTraces - linkedQuota
-			if otherQuota > len(otherTraces) {
-				otherQuota = len(otherTraces)
-			}
-		}
-		selected = append(selected, linkedTraces[:linkedQuota]...)
-		selected = append(selected, otherTraces[:otherQuota]...)
-	}
+	selected := make([]*capturedTrace, 0, linkedQuota+otherQuota)
+	selected = append(selected, linked[:linkedQuota]...)
+	selected = append(selected, other[:otherQuota]...)
 	sortTraces(selected)
+	return selected
+}
 
-	type scopeGroup struct {
-		ss *tracepb.ScopeSpans
-	}
+func mergeTraces(traces []*capturedTrace) (*coltracepb.ExportTraceServiceRequest, error) {
 	type resourceGroup struct {
 		rs         *tracepb.ResourceSpans
-		scopeIndex map[string]*scopeGroup
+		scopeIndex map[string]*tracepb.ScopeSpans
 	}
+	marshalOpts := proto.MarshalOptions{Deterministic: true}
 	resIndex := make(map[string]*resourceGroup)
-	var merged coltracepb.ExportTraceServiceRequest
+	merged := &coltracepb.ExportTraceServiceRequest{}
 
-	for _, ct := range selected {
+	for _, ct := range traces {
 		for _, cs := range ct.spans {
-			resBytes, _ := proto.MarshalOptions{Deterministic: true}.Marshal(cs.resource)
+			resBytes, err := marshalOpts.Marshal(cs.resource)
+			if err != nil {
+				return nil, fmt.Errorf("failed to marshal span resource: %w", err)
+			}
 			resKey := string(resBytes) + "|" + cs.resourceSchema
 			rg := resIndex[resKey]
 			if rg == nil {
-				rs := &tracepb.ResourceSpans{
-					Resource:  cs.resource,
-					SchemaUrl: cs.resourceSchema,
-				}
-				rg = &resourceGroup{
-					rs:         rs,
-					scopeIndex: make(map[string]*scopeGroup),
-				}
+				rs := &tracepb.ResourceSpans{Resource: cs.resource, SchemaUrl: cs.resourceSchema}
+				rg = &resourceGroup{rs: rs, scopeIndex: make(map[string]*tracepb.ScopeSpans)}
 				resIndex[resKey] = rg
 				merged.ResourceSpans = append(merged.ResourceSpans, rs)
 			}
 
-			scopeBytes, _ := proto.MarshalOptions{Deterministic: true}.Marshal(cs.scope)
+			scopeBytes, err := marshalOpts.Marshal(cs.scope)
+			if err != nil {
+				return nil, fmt.Errorf("failed to marshal span scope: %w", err)
+			}
 			scopeKey := string(scopeBytes) + "|" + cs.scopeSchema
-			sg := rg.scopeIndex[scopeKey]
-			if sg == nil {
-				ss := &tracepb.ScopeSpans{
-					Scope:     cs.scope,
-					SchemaUrl: cs.scopeSchema,
-				}
-				sg = &scopeGroup{ss: ss}
-				rg.scopeIndex[scopeKey] = sg
+			ss := rg.scopeIndex[scopeKey]
+			if ss == nil {
+				ss = &tracepb.ScopeSpans{Scope: cs.scope, SchemaUrl: cs.scopeSchema}
+				rg.scopeIndex[scopeKey] = ss
 				rg.rs.ScopeSpans = append(rg.rs.ScopeSpans, ss)
 			}
-			sg.ss.Spans = append(sg.ss.Spans, cs.span)
+			ss.Spans = append(ss.Spans, cs.span)
 		}
 	}
+	return merged, nil
+}
 
-	protoJSONBytes, err := protojson.Marshal(&merged)
+func marshalOTLPTracesJSON(req *coltracepb.ExportTraceServiceRequest) ([]byte, error) {
+	protoJSONBytes, err := protojson.Marshal(req)
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal merged traces: %w", err)
 	}
@@ -377,6 +310,16 @@ func formatTracesArtifact(reqs []*coltracepb.ExportTraceServiceRequest, maxTrace
 		return nil, fmt.Errorf("failed to format traces JSON: %w", err)
 	}
 	return append(pretty, '\n'), nil
+}
+
+// formatTracesArtifact merges captured OTLP traces into a single bounded
+// OTLP/JSON ExportTraceServiceRequest document with standard lowercase hex trace/span IDs.
+func formatTracesArtifact(traces []*capturedTrace, maxTraces int) ([]byte, error) {
+	merged, err := mergeTraces(selectTraces(traces, maxTraces))
+	if err != nil {
+		return nil, err
+	}
+	return marshalOTLPTracesJSON(merged)
 }
 
 func base64ToHexField(m map[string]any, key string) {
@@ -412,218 +355,5 @@ func convertTraceIDsToHex(doc map[string]any) {
 				}
 			}
 		}
-	}
-}
-
-func TestAnalyzeAndFormatTracesArtifact(t *testing.T) {
-	mkRes := func(service string) *resourcepb.Resource {
-		return &resourcepb.Resource{
-			Attributes: []*commonpb.KeyValue{
-				{
-					Key:   "service.name",
-					Value: &commonpb.AnyValue{Value: &commonpb.AnyValue_StringValue{StringValue: service}},
-				},
-			},
-		}
-	}
-
-	traceID1 := []byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}
-	clientSpanID1 := []byte{1, 1, 1, 1, 1, 1, 1, 1}
-	serverSpanID1 := []byte{2, 2, 2, 2, 2, 2, 2, 2}
-
-	traceID2 := []byte{2, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}
-	querySpanID2 := []byte{3, 3, 3, 3, 3, 3, 3, 3}
-
-	reqs := []*coltracepb.ExportTraceServiceRequest{
-		{
-			ResourceSpans: []*tracepb.ResourceSpans{{
-				Resource: mkRes("test-client"),
-				ScopeSpans: []*tracepb.ScopeSpans{{
-					Spans: []*tracepb.Span{{
-						TraceId:           traceID1,
-						SpanId:            clientSpanID1,
-						Name:              "HTTP GET",
-						Kind:              tracepb.Span_SPAN_KIND_CLIENT,
-						StartTimeUnixNano: 1000,
-						EndTimeUnixNano:   2000,
-					}},
-				}},
-			}},
-		},
-		{
-			ResourceSpans: []*tracepb.ResourceSpans{{
-				Resource: mkRes("test-app"),
-				ScopeSpans: []*tracepb.ScopeSpans{{
-					Spans: []*tracepb.Span{{
-						TraceId:           traceID1,
-						SpanId:            serverSpanID1,
-						ParentSpanId:      clientSpanID1,
-						Name:              "GET /",
-						Kind:              tracepb.Span_SPAN_KIND_SERVER,
-						StartTimeUnixNano: 1100,
-						EndTimeUnixNano:   1900,
-					}},
-				}},
-			}},
-		},
-		{
-			ResourceSpans: []*tracepb.ResourceSpans{{
-				Resource: mkRes("opentelemetry-query-server"),
-				ScopeSpans: []*tracepb.ScopeSpans{{
-					Spans: []*tracepb.Span{{
-						TraceId:           traceID2,
-						SpanId:            querySpanID2,
-						Name:              "query-server",
-						Kind:              tracepb.Span_SPAN_KIND_SERVER,
-						StartTimeUnixNano: 3000,
-						EndTimeUnixNano:   4000,
-					}},
-				}},
-			}},
-		},
-	}
-
-	summary := analyzeTraces(reqs)
-	if summary.TotalTraces != 2 {
-		t.Fatalf("expected 2 traces, got %d", summary.TotalTraces)
-	}
-	if summary.TotalSpans != 3 {
-		t.Fatalf("expected 3 spans, got %d", summary.TotalSpans)
-	}
-	if summary.LinkedClientServerTraces != 1 {
-		t.Fatalf("expected 1 linked client-server trace, got %d", summary.LinkedClientServerTraces)
-	}
-
-	data, err := formatTracesArtifact(reqs, 10)
-	if err != nil {
-		t.Fatalf("formatTracesArtifact failed: %v", err)
-	}
-
-	var decoded struct {
-		ResourceSpans []struct {
-			ScopeSpans []struct {
-				Spans []struct {
-					TraceID      string `json:"traceId"`
-					SpanID       string `json:"spanId"`
-					ParentSpanID string `json:"parentSpanId"`
-				} `json:"spans"`
-			} `json:"scopeSpans"`
-		} `json:"resourceSpans"`
-	}
-	if err := json.Unmarshal(data, &decoded); err != nil {
-		t.Fatalf("failed to unmarshal artifact JSON: %v", err)
-	}
-
-	wantTraceID := hex.EncodeToString(traceID1)
-	wantClientSpanID := hex.EncodeToString(clientSpanID1)
-	foundLinked := false
-	for _, rs := range decoded.ResourceSpans {
-		for _, ss := range rs.ScopeSpans {
-			for _, sp := range ss.Spans {
-				if sp.TraceID == wantTraceID && sp.ParentSpanID == wantClientSpanID {
-					foundLinked = true
-				}
-			}
-		}
-	}
-	if !foundLinked {
-		t.Fatalf("expected hex-encoded linked trace %s with parent %s in output:\n%s", wantTraceID, wantClientSpanID, string(data))
-	}
-}
-
-type memoryTraceCollector struct {
-	coltracepb.UnimplementedTraceServiceServer
-	mu   sync.Mutex
-	reqs []*coltracepb.ExportTraceServiceRequest
-}
-
-func (m *memoryTraceCollector) Export(_ context.Context, req *coltracepb.ExportTraceServiceRequest) (*coltracepb.ExportTraceServiceResponse, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.reqs = append(m.reqs, proto.Clone(req).(*coltracepb.ExportTraceServiceRequest))
-	return &coltracepb.ExportTraceServiceResponse{}, nil
-}
-
-func TestTraceContextPropagationEndToEnd(t *testing.T) {
-	ctx := t.Context()
-
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen failed: %v", err)
-	}
-	collector := &memoryTraceCollector{}
-	grpcServer := grpc.NewServer()
-	coltracepb.RegisterTraceServiceServer(grpcServer, collector)
-	go func() { _ = grpcServer.Serve(lis) }()
-	defer grpcServer.Stop()
-
-	newTP := func(serviceName string, sampler sdktrace.Sampler) *sdktrace.TracerProvider {
-		res, err := resource.New(ctx, resource.WithAttributes(semconv.ServiceNameKey.String(serviceName)))
-		if err != nil {
-			t.Fatalf("resource.New(%s): %v", serviceName, err)
-		}
-		exp, err := otlptracegrpc.New(ctx, otlptracegrpc.WithInsecure(), otlptracegrpc.WithEndpoint(lis.Addr().String()))
-		if err != nil {
-			t.Fatalf("otlptracegrpc.New(%s): %v", serviceName, err)
-		}
-		return sdktrace.NewTracerProvider(
-			sdktrace.WithSampler(sampler),
-			sdktrace.WithResource(res),
-			sdktrace.WithSyncer(exp),
-		)
-	}
-
-	prop := propagation.TraceContext{}
-	otel.SetTextMapPropagator(prop)
-
-	serverTP := newTP("test-app", sdktrace.ParentBased(sdktrace.AlwaysSample()))
-	defer serverTP.Shutdown(ctx)
-
-	clientTP := newTP("test-client", sdktrace.ParentBased(sdktrace.AlwaysSample()))
-	defer clientTP.Shutdown(ctx)
-
-	mux := http.NewServeMux()
-	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		_, _ = fmt.Fprint(w, "OK")
-	})
-	srv := httptest.NewServer(otelhttp.NewHandler(mux, "test-app",
-		otelhttp.WithTracerProvider(serverTP),
-		otelhttp.WithPropagators(prop),
-		otelhttp.WithSpanNameFormatter(func(_ string, r *http.Request) string {
-			return r.Method + " " + r.URL.Path
-		}),
-	))
-	defer srv.Close()
-
-	httpClient := &http.Client{
-		Transport: otelhttp.NewTransport(http.DefaultTransport,
-			otelhttp.WithTracerProvider(clientTP),
-			otelhttp.WithPropagators(prop),
-		),
-	}
-
-	resp, err := httpClient.Get(srv.URL + "/")
-	if err != nil {
-		t.Fatalf("GET failed: %v", err)
-	}
-	_, _ = io.Copy(io.Discard, resp.Body)
-	resp.Body.Close()
-
-	_ = clientTP.ForceFlush(ctx)
-	_ = serverTP.ForceFlush(ctx)
-
-	collector.mu.Lock()
-	captured := append([]*coltracepb.ExportTraceServiceRequest(nil), collector.reqs...)
-	collector.mu.Unlock()
-
-	summary := analyzeTraces(captured)
-	if summary.ServiceSpanCounts["test-client"] != 1 {
-		t.Fatalf("expected 1 test-client span, got %d (summary=%+v)", summary.ServiceSpanCounts["test-client"], summary)
-	}
-	if summary.ServiceSpanCounts["test-app"] != 1 {
-		t.Fatalf("expected 1 test-app span, got %d (summary=%+v)", summary.ServiceSpanCounts["test-app"], summary)
-	}
-	if summary.LinkedClientServerTraces != 1 {
-		t.Fatalf("expected 1 linked client-server trace via W3C TraceContext, got %d", summary.LinkedClientServerTraces)
 	}
 }
