@@ -1,0 +1,711 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Ollie Trace Explorer</title>
+<style>
+:root {
+  --bg: #0f172a; --card: #1e293b; --card2: #162032; --text: #f1f5f9;
+  --muted: #94a3b8; --border: #334155; --accent: #38bdf8; --accent-hover: #0ea5e9;
+  --err: #ef4444; --ok: #10b981; --warn: #f59e0b;
+}
+* { box-sizing: border-box; margin: 0; padding: 0; }
+body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--text); line-height: 1.45; padding: 1.5rem; }
+.wrap { max-width: 1440px; margin: 0 auto; }
+header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 1rem; margin-bottom: 1.25rem; }
+h1 { font-size: 1.5rem; font-weight: 700; }
+h1 span { color: var(--accent); }
+.src-bar { display: flex; align-items: center; gap: 0.75rem; flex-wrap: wrap; }
+.pill { display: inline-block; padding: 0.15rem 0.5rem; border-radius: 4px; font-size: 0.75rem; font-weight: 600; background: rgba(56,189,248,0.15); color: #7dd3fc; border: 1px solid rgba(56,189,248,0.3); }
+.pill-err { background: rgba(239,68,68,0.2); color: #fca5a5; border-color: rgba(239,68,68,0.35); }
+.pill-ok { background: rgba(16,185,129,0.2); color: #86efac; border-color: rgba(16,185,129,0.35); }
+.pill-muted { background: rgba(148,163,184,0.12); color: var(--muted); border-color: var(--border); }
+button, .btn { background: var(--accent); color: #0f172a; border: none; padding: 0.45rem 0.9rem; border-radius: 6px; font-size: 0.85rem; font-weight: 600; cursor: pointer; }
+button:hover, .btn:hover { background: var(--accent-hover); }
+.btn-ghost { background: var(--card); color: var(--text); border: 1px solid var(--border); }
+.btn-ghost:hover { background: #273549; }
+.kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 0.75rem; margin-bottom: 1.25rem; }
+.kpi { background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 0.85rem 1rem; }
+.kpi-label { font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); }
+.kpi-val { font-size: 1.35rem; font-weight: 700; margin-top: 0.2rem; font-variant-numeric: tabular-nums; }
+.tabs { display: flex; gap: 0.5rem; border-bottom: 1px solid var(--border); margin-bottom: 1.25rem; flex-wrap: wrap; }
+.tab { background: none; color: var(--muted); border-radius: 6px 6px 0 0; padding: 0.6rem 1rem; border-bottom: 2px solid transparent; }
+.tab:hover { background: rgba(255,255,255,0.03); color: var(--text); }
+.tab.active { color: var(--accent); border-bottom-color: var(--accent); }
+.panel { background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 1rem; margin-bottom: 1.25rem; }
+.filters { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 0.75rem; align-items: end; }
+.field { display: flex; flex-direction: column; gap: 0.3rem; }
+.field label { font-size: 0.75rem; color: var(--muted); font-weight: 500; }
+input, select { background: var(--bg); border: 1px solid var(--border); color: var(--text); padding: 0.45rem 0.65rem; border-radius: 6px; font-size: 0.85rem; width: 100%; outline: none; }
+input:focus, select:focus { border-color: var(--accent); }
+table { width: 100%; border-collapse: collapse; font-size: 0.85rem; text-align: left; }
+th { background: rgba(15,23,42,0.55); padding: 0.6rem 0.75rem; font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); border-bottom: 1px solid var(--border); }
+td { padding: 0.55rem 0.75rem; border-bottom: 1px solid var(--border); vertical-align: middle; }
+tr.clickable { cursor: pointer; }
+tr.clickable:hover { background: rgba(56,189,248,0.06); }
+tr.selected { background: rgba(56,189,248,0.12); }
+.mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.8rem; }
+.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.dur-bar-wrap { display: flex; align-items: center; gap: 0.5rem; justify-content: flex-end; }
+.dur-track { width: 80px; height: 6px; background: var(--bg); border-radius: 3px; overflow: hidden; }
+.dur-fill { height: 100%; background: var(--accent); border-radius: 3px; }
+.dur-fill.err { background: var(--err); }
+.wf-header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 0.75rem; margin-bottom: 1rem; padding-bottom: 0.75rem; border-bottom: 1px solid var(--border); }
+.wf-grid { display: grid; grid-template-columns: minmax(260px, 38%) 1fr; border: 1px solid var(--border); border-radius: 6px; overflow: hidden; }
+.wf-ruler { display: flex; justify-content: space-between; font-size: 0.7rem; color: var(--muted); padding: 0.35rem 0.5rem; background: rgba(15,23,42,0.55); border-bottom: 1px solid var(--border); }
+.wf-row { display: contents; cursor: pointer; }
+.wf-row:hover > div { background: rgba(56,189,248,0.06); }
+.wf-row.selected > div { background: rgba(56,189,248,0.14); }
+.wf-label { padding: 0.4rem 0.6rem; border-bottom: 1px solid var(--border); border-right: 1px solid var(--border); display: flex; align-items: center; gap: 0.4rem; overflow: hidden; white-space: nowrap; font-size: 0.82rem; }
+.wf-track { position: relative; border-bottom: 1px solid var(--border); min-height: 2rem; background: var(--card2); }
+.wf-bar { position: absolute; top: 6px; height: 18px; border-radius: 3px; min-width: 3px; }
+.wf-bar-text { position: absolute; top: 6px; font-size: 0.72rem; color: var(--muted); white-space: nowrap; padding-left: 4px; }
+.svc-dot { width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; }
+.span-detail { margin-top: 1rem; padding-top: 1rem; border-top: 1px solid var(--border); }
+.attr-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 1rem; margin-top: 0.75rem; }
+.attr-box { background: var(--bg); border: 1px solid var(--border); border-radius: 6px; padding: 0.75rem; overflow-x: auto; }
+.attr-box h4 { font-size: 0.78rem; text-transform: uppercase; color: var(--muted); margin-bottom: 0.5rem; }
+.hist-row { display: grid; grid-template-columns: 95px 1fr 56px; align-items: center; gap: 0.75rem; margin-bottom: 0.5rem; cursor: pointer; padding: 0.2rem 0.4rem; border-radius: 4px; }
+.hist-row:hover { background: rgba(56,189,248,0.08); }
+.hist-track { height: 18px; background: var(--bg); border-radius: 4px; overflow: hidden; }
+.hist-fill { height: 100%; background: var(--accent); border-radius: 4px; }
+.empty { padding: 2.5rem 1rem; text-align: center; color: var(--muted); }
+.banner { background: rgba(245,158,11,0.12); border: 1px solid rgba(245,158,11,0.35); color: #fde68a; padding: 0.7rem 1rem; border-radius: 6px; margin-bottom: 1rem; font-size: 0.85rem; display: none; }
+.drop-overlay { position: fixed; inset: 0; background: rgba(15,23,42,0.85); border: 3px dashed var(--accent); display: none; align-items: center; justify-content: center; font-size: 1.25rem; font-weight: 600; color: var(--accent); z-index: 50; pointer-events: none; }
+.drop-overlay.show { display: flex; }
+.section-title { font-size: 0.95rem; font-weight: 600; margin-bottom: 0.75rem; }
+@media (max-width: 820px) { .wf-grid { grid-template-columns: 1fr; } .wf-label { border-right: none; } }
+</style>
+</head>
+<body>
+<div class="drop-overlay" id="drop-overlay">Drop OTLP or Trace Bundle JSON file to inspect</div>
+<div class="wrap">
+  <header>
+    <div>
+      <h1>Ollie <span>Trace Explorer</span></h1>
+      <div style="font-size:0.8rem;color:var(--muted)" id="source-info">Loading traces...</div>
+    </div>
+    <div class="src-bar">
+      <input type="file" id="file-input" accept=".json,application/json" style="display:none">
+      <button type="button" class="btn-ghost" id="open-file-btn">Load JSON File</button>
+    </div>
+  </header>
+
+  <div class="banner" id="banner"></div>
+  <section class="kpis" id="kpis"></section>
+
+  <nav class="tabs" id="tabs">
+    <button type="button" class="tab active" data-tab="traces">Traces</button>
+    <button type="button" class="tab" data-tab="services">Services &amp; Operations</button>
+    <button type="button" class="tab" data-tab="latency">Latency Breakdown</button>
+    <button type="button" class="tab" data-tab="errors">Errors</button>
+  </nav>
+
+  <section id="view-traces">
+    <div class="panel">
+      <div class="filters">
+        <div class="field"><label for="f-svc">Service</label><select id="f-svc"><option value="">All services</option></select></div>
+        <div class="field"><label for="f-op">Operation</label><select id="f-op"><option value="">All operations</option></select></div>
+        <div class="field"><label for="f-status">Status</label>
+          <select id="f-status"><option value="">All</option><option value="error">Errors only</option><option value="ok">No errors</option></select>
+        </div>
+        <div class="field"><label for="f-min">Min Duration (ms)</label><input type="number" id="f-min" min="0" step="0.1" placeholder="0"></div>
+        <div class="field"><label for="f-text">Search</label><input type="text" id="f-text" placeholder="trace id, span, attribute..."></div>
+        <div class="field"><label for="f-sort">Sort</label>
+          <select id="f-sort"><option value="newest">Newest</option><option value="slowest">Slowest</option><option value="spans">Most spans</option></select>
+        </div>
+        <div class="field"><button type="button" class="btn-ghost" id="f-clear">Reset</button></div>
+      </div>
+    </div>
+
+    <div class="panel" id="waterfall-panel" style="display:none"></div>
+
+    <div class="panel" style="padding:0;overflow:hidden">
+      <div style="padding:0.65rem 0.9rem;border-bottom:1px solid var(--border);font-size:0.82rem;color:var(--muted)" id="trace-count"></div>
+      <div style="overflow-x:auto">
+        <table>
+          <thead><tr><th>Trace ID</th><th>Root Operation</th><th>Services</th><th class="num">Spans</th><th>Status</th><th class="num">Duration</th><th>Start Time</th></tr></thead>
+          <tbody id="trace-rows"></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <section id="view-services" style="display:none"></section>
+  <section id="view-latency" style="display:none"></section>
+  <section id="view-errors" style="display:none"></section>
+</div>
+
+<script>
+const COLORS = ['#38bdf8','#34d399','#a78bfa','#fbbf24','#fb7185','#2dd4bf','#60a5fa','#f97316'];
+const state = { bundle: null, analyses: null, tab: 'traces', selectedTraceId: null, selectedSpanId: null, serviceColors: {} };
+const $ = (id) => document.getElementById(id);
+
+function esc(v) {
+  return String(v ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+}
+function fmtMs(ms) { return ms >= 1000 ? (ms / 1000).toFixed(2) + 's' : Number(ms || 0).toFixed(ms < 10 ? 2 : 1) + 'ms'; }
+function fmtTime(ns) {
+  if (!ns) return '';
+  const d = new Date(Number(ns) / 1e6);
+  return isNaN(d.getTime()) ? '' : d.toISOString().replace('T', ' ').slice(0, 23);
+}
+function svcColor(svc) {
+  if (!state.serviceColors[svc]) {
+    const idx = Object.keys(state.serviceColors).length % COLORS.length;
+    state.serviceColors[svc] = COLORS[idx];
+  }
+  return state.serviceColors[svc];
+}
+function showBanner(msg) {
+  const b = $('banner');
+  b.textContent = msg || '';
+  b.style.display = msg ? 'block' : 'none';
+}
+
+// Client-side OTLP/JSON normalization (so users can drop raw CI traces.json directly).
+function b64OrHex(s) {
+  if (!s) return '';
+  if (/^[0-9a-fA-F]+$/.test(s) && s.length % 2 === 0) return s.toLowerCase();
+  try {
+    const bin = atob(s);
+    return Array.from(bin, (c) => c.charCodeAt(0).toString(16).padStart(2, '0')).join('');
+  } catch { return s; }
+}
+function decodeAny(v) {
+  if (!v || typeof v !== 'object') return v;
+  if ('stringValue' in v) return v.stringValue;
+  if ('boolValue' in v) return v.boolValue;
+  if ('intValue' in v) return Number(v.intValue);
+  if ('doubleValue' in v) return v.doubleValue;
+  if ('bytesValue' in v) return v.bytesValue;
+  if (v.arrayValue) return (v.arrayValue.values || []).map(decodeAny);
+  if (v.kvlistValue) return decodeAttrs(v.kvlistValue.values);
+  return null;
+}
+function decodeAttrs(list) {
+  if (!list || !list.length) return undefined;
+  const out = {};
+  for (const kv of list) out[kv.key] = decodeAny(kv.value);
+  return out;
+}
+function normEnum(val, prefix, names) {
+  if (typeof val === 'number') return names[val] || names[0];
+  if (typeof val === 'string') {
+    const t = val.toUpperCase().replace(prefix, '');
+    return names.includes(t) ? t : names[0];
+  }
+  return names[0];
+}
+function normalizeOTLP(docs) {
+  const byTrace = new Map(), seen = new Set(), svcs = new Set();
+  const kinds = ['UNSPECIFIED','INTERNAL','SERVER','CLIENT','PRODUCER','CONSUMER'];
+  const statuses = ['UNSET','OK','ERROR'];
+  for (const doc of docs) {
+    for (const rs of (doc.resourceSpans || [])) {
+      const resAttrs = decodeAttrs(rs.resource && rs.resource.attributes);
+      const svc = (resAttrs && typeof resAttrs['service.name'] === 'string' && resAttrs['service.name']) || 'unknown';
+      for (const ss of (rs.scopeSpans || [])) {
+        const scope = (ss.scope && ss.scope.name) || '';
+        for (const sp of (ss.spans || [])) {
+          const tid = b64OrHex(sp.traceId), sid = b64OrHex(sp.spanId), pid = b64OrHex(sp.parentSpanId);
+          if (!tid || !sid || seen.has(tid + ':' + sid)) continue;
+          seen.add(tid + ':' + sid);
+          svcs.add(svc);
+          const sNs = Number(sp.startTimeUnixNano || 0), eNs = Number(sp.endTimeUnixNano || 0);
+          const span = {
+            traceId: tid, spanId: sid, parentSpanId: pid || undefined,
+            service: svc, name: sp.name || '',
+            kind: normEnum(sp.kind, 'SPAN_KIND_', kinds),
+            startTimeUnixNano: sNs, endTimeUnixNano: eNs,
+            durationMs: Math.round(Math.max(0, eNs - sNs) / 1e3) / 1e3,
+            status: normEnum(sp.status && sp.status.code, 'STATUS_CODE_', statuses),
+            statusMessage: (sp.status && sp.status.message) || '',
+            scope, attributes: decodeAttrs(sp.attributes), resourceAttributes: resAttrs,
+            events: (sp.events || []).map((e) => ({ timeUnixNano: Number(e.timeUnixNano || 0), name: e.name || '', attributes: decodeAttrs(e.attributes) }))
+          };
+          if (!byTrace.has(tid)) byTrace.set(tid, []);
+          byTrace.get(tid).push(span);
+        }
+      }
+    }
+  }
+  const traces = [];
+  let totalSpans = 0;
+  for (const [tid, spans] of byTrace) {
+    spans.sort((a, b) => (a.startTimeUnixNano - b.startTimeUnixNano) || a.spanId.localeCompare(b.spanId));
+    totalSpans += spans.length;
+    const idSet = new Set(spans.map((s) => s.spanId));
+    const root = spans.find((s) => !s.parentSpanId || !idSet.has(s.parentSpanId)) || spans[0];
+    const start = Math.min(...spans.map((s) => s.startTimeUnixNano));
+    const end = Math.max(...spans.map((s) => s.endTimeUnixNano));
+    const errCount = spans.filter((s) => s.status === 'ERROR').length;
+    traces.push({
+      traceId: tid, rootService: root.service, rootOperation: root.name,
+      startTimeUnixNano: start, endTimeUnixNano: end,
+      durationMs: Math.round(Math.max(0, end - start) / 1e3) / 1e3,
+      spanCount: spans.length, services: [...new Set(spans.map((s) => s.service))].sort(),
+      hasError: errCount > 0, errorCount: errCount, spans
+    });
+  }
+  traces.sort((a, b) => (b.startTimeUnixNano - a.startTimeUnixNano) || a.traceId.localeCompare(b.traceId));
+  return { schemaVersion: 'v1', traceCount: traces.length, spanCount: totalSpans, services: [...svcs].sort(), traces };
+}
+
+function pct(sorted, p) {
+  if (!sorted.length) return 0;
+  const idx = Math.min(Math.max(Math.ceil(p * sorted.length) - 1, 0), sorted.length - 1);
+  return Math.round(sorted[idx] * 1000) / 1000;
+}
+function avg(arr) { return arr.length ? Math.round((arr.reduce((a, b) => a + b, 0) / arr.length) * 1000) / 1000 : 0; }
+
+function computeAnalyses(bundle) {
+  const svcMap = new Map(), opMap = new Map();
+  const buckets = [
+    { label: '< 1ms', minMs: 0, maxMs: 1, count: 0 },
+    { label: '1-5ms', minMs: 1, maxMs: 5, count: 0 },
+    { label: '5-25ms', minMs: 5, maxMs: 25, count: 0 },
+    { label: '25-100ms', minMs: 25, maxMs: 100, count: 0 },
+    { label: '100-500ms', minMs: 100, maxMs: 500, count: 0 },
+    { label: '>= 500ms', minMs: 500, count: 0 }
+  ];
+  const durs = [], slowest = [], errorTraces = [];
+  let totalErrors = 0;
+  for (const t of bundle.traces) {
+    durs.push(t.durationMs);
+    const b = buckets.find((x) => t.durationMs >= x.minMs && (!x.maxMs || t.durationMs < x.maxMs));
+    if (b) b.count++;
+    const ref = { traceId: t.traceId, rootService: t.rootService, rootOperation: t.rootOperation, durationMs: t.durationMs, spanCount: t.spanCount, hasError: t.hasError, errorCount: t.errorCount, sampleMessage: '' };
+    slowest.push(ref);
+    for (const s of t.spans) {
+      if (!svcMap.has(s.service)) svcMap.set(s.service, { service: s.service, spans: 0, errors: 0, traces: new Set(), durs: [] });
+      const sa = svcMap.get(s.service);
+      sa.spans++; sa.traces.add(t.traceId); sa.durs.push(s.durationMs);
+      const ok = s.service + '\0' + s.name;
+      if (!opMap.has(ok)) opMap.set(ok, { service: s.service, operation: s.name, spans: 0, errors: 0, durs: [], sampleMessage: '' });
+      const oa = opMap.get(ok);
+      oa.spans++; oa.durs.push(s.durationMs);
+      if (s.status === 'ERROR') {
+        sa.errors++; oa.errors++; totalErrors++;
+        if (!oa.sampleMessage && s.statusMessage) oa.sampleMessage = s.statusMessage;
+        if (!ref.sampleMessage && s.statusMessage) ref.sampleMessage = s.statusMessage;
+      }
+    }
+    if (t.hasError) errorTraces.push(ref);
+  }
+  const toStat = (a) => {
+    a.durs.sort((x, y) => x - y);
+    return { service: a.service, operation: a.operation, spanCount: a.spans, traceCount: a.traces ? a.traces.size : 0, errorCount: a.errors, errorRate: Math.round((a.errors / a.spans) * 1000) / 1000, avgDurationMs: avg(a.durs), p95DurationMs: pct(a.durs, 0.95), maxDurationMs: a.durs[a.durs.length - 1] };
+  };
+  const services = [...svcMap.values()].map(toStat).sort((a, b) => b.spanCount - a.spanCount || a.service.localeCompare(b.service));
+  const operations = [...opMap.values()].map(toStat).sort((a, b) => b.spanCount - a.spanCount || a.service.localeCompare(b.service) || a.operation.localeCompare(b.operation));
+  const byOperation = [...opMap.values()].filter((a) => a.errors > 0).map((a) => ({ service: a.service, operation: a.operation, errorCount: a.errors, sampleMessage: a.sampleMessage })).sort((a, b) => b.errorCount - a.errorCount || a.service.localeCompare(b.service));
+  slowest.sort((a, b) => b.durationMs - a.durationMs || a.traceId.localeCompare(b.traceId));
+  durs.sort((a, b) => a - b);
+  return {
+    services: { totalTraces: bundle.traceCount, totalSpans: bundle.spanCount, totalErrors, services, operations },
+    latency: { traceCount: durs.length, avgMs: avg(durs), minMs: durs[0] || 0, p50Ms: pct(durs, 0.5), p90Ms: pct(durs, 0.9), p95Ms: pct(durs, 0.95), p99Ms: pct(durs, 0.99), maxMs: durs[durs.length - 1] || 0, buckets, slowestTraces: slowest.slice(0, 10) },
+    errors: { errorTraceCount: errorTraces.length, errorSpanCount: totalErrors, totalTraceCount: bundle.traceCount, totalSpanCount: bundle.spanCount, byOperation, errorTraces }
+  };
+}
+
+function parseTraceText(text) {
+  const trimmed = text.trim();
+  if (!trimmed) return { schemaVersion: 'v1', traceCount: 0, spanCount: 0, services: [], traces: [] };
+  let parsed;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    const docs = trimmed.split(String.fromCharCode(10)).filter((l) => l.trim()).map((l) => JSON.parse(l));
+    return normalizeOTLP(docs);
+  }
+  if (Array.isArray(parsed)) return normalizeOTLP(parsed);
+  if (parsed.resourceSpans) return normalizeOTLP([parsed]);
+  if (Array.isArray(parsed.traces)) return parsed;
+  throw new Error('Unrecognized trace JSON format (expected normalized traces.json or OTLP resourceSpans)');
+}
+
+function loadDataset(bundle, analyses, sourceLabel) {
+  state.bundle = bundle;
+  state.analyses = analyses || computeAnalyses(bundle);
+  state.selectedTraceId = null;
+  state.selectedSpanId = null;
+  state.serviceColors = {};
+  (bundle.services || []).forEach(svcColor);
+  $('source-info').textContent = `${sourceLabel} — ${bundle.traceCount} traces, ${bundle.spanCount} spans`;
+  showBanner('');
+  populateFilterOptions();
+  renderAll();
+}
+
+function populateFilterOptions() {
+  const svcs = state.bundle.services || [];
+  const ops = [...new Set(state.bundle.traces.flatMap((t) => t.spans.map((s) => s.name)))].sort();
+  $('f-svc').innerHTML = '<option value="">All services</option>' + svcs.map((s) => `<option value="${esc(s)}">${esc(s)}</option>`).join('');
+  $('f-op').innerHTML = '<option value="">All operations</option>' + ops.map((o) => `<option value="${esc(o)}">${esc(o)}</option>`).join('');
+}
+
+function renderAll() {
+  renderKPIs();
+  renderTraces();
+  renderWaterfall();
+  renderServicesView();
+  renderLatencyView();
+  renderErrorsView();
+  switchTab(state.tab);
+}
+
+function renderKPIs() {
+  const b = state.bundle, a = state.analyses;
+  const items = [
+    ['Traces', b.traceCount],
+    ['Spans', b.spanCount],
+    ['Services', (b.services || []).length],
+    ['Error Traces', a.errors.errorTraceCount, a.errors.errorTraceCount > 0 ? 'var(--err)' : 'var(--ok)'],
+    ['P95 Latency', fmtMs(a.latency.p95Ms)]
+  ];
+  $('kpis').innerHTML = items.map(([l, v, c]) => `<div class="kpi"><div class="kpi-label">${esc(l)}</div><div class="kpi-val" style="${c ? 'color:' + c : ''}">${esc(v)}</div></div>`).join('');
+}
+
+function filteredTraces() {
+  const svc = $('f-svc').value;
+  const op = $('f-op').value;
+  const st = $('f-status').value;
+  const minMs = parseFloat($('f-min').value) || 0;
+  const q = $('f-text').value.trim().toLowerCase();
+  const sort = $('f-sort').value;
+
+  const list = (state.bundle.traces || []).filter((t) => {
+    if (svc && !(t.services || []).includes(svc)) return false;
+    if (op && !t.spans.some((s) => s.name === op)) return false;
+    if (st === 'error' && !t.hasError) return false;
+    if (st === 'ok' && t.hasError) return false;
+    if (minMs > 0 && t.durationMs < minMs) return false;
+    if (q) {
+      const hay = [t.traceId, t.rootService, t.rootOperation, ...t.spans.flatMap((s) => [
+        s.service, s.name, s.statusMessage,
+        ...Object.entries(s.attributes || {}).map(([k, v]) => k + '=' + JSON.stringify(v)),
+        ...Object.entries(s.resourceAttributes || {}).map(([k, v]) => k + '=' + JSON.stringify(v))
+      ])].join(' ').toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+
+  if (sort === 'slowest') list.sort((a, b) => b.durationMs - a.durationMs);
+  else if (sort === 'spans') list.sort((a, b) => b.spanCount - a.spanCount || b.durationMs - a.durationMs);
+  else list.sort((a, b) => b.startTimeUnixNano - a.startTimeUnixNano);
+  return list;
+}
+
+function renderTraces() {
+  const list = filteredTraces();
+  const maxDur = Math.max(...list.map((t) => t.durationMs), 0.001);
+  $('trace-count').textContent = `Showing ${list.length} of ${state.bundle.traceCount} traces`;
+  if (!list.length) {
+    $('trace-rows').innerHTML = '<tr><td colspan="7" class="empty">No traces match the current filters.</td></tr>';
+    return;
+  }
+  $('trace-rows').innerHTML = list.map((t) => {
+    const sel = t.traceId === state.selectedTraceId ? ' selected' : '';
+    const pctW = Math.max(4, Math.min(100, (t.durationMs / maxDur) * 100));
+    const svcs = (t.services || []).map((s) => `<span class="pill" style="border-color:${svcColor(s)};color:${svcColor(s)};background:transparent">${esc(s)}</span>`).join(' ');
+    const badge = t.hasError ? `<span class="pill pill-err">ERROR (${t.errorCount})</span>` : '<span class="pill pill-ok">OK</span>';
+    return `<tr class="clickable${sel}" data-tid="${esc(t.traceId)}">
+      <td class="mono">${esc(t.traceId.slice(0, 16))}</td>
+      <td><strong>${esc(t.rootService)}</strong> <span style="color:var(--muted)">${esc(t.rootOperation)}</span></td>
+      <td>${svcs}</td>
+      <td class="num">${t.spanCount}</td>
+      <td>${badge}</td>
+      <td class="num"><div class="dur-bar-wrap"><div class="dur-track"><div class="dur-fill${t.hasError ? ' err' : ''}" style="width:${pctW}%"></div></div>${esc(fmtMs(t.durationMs))}</div></td>
+      <td class="mono" style="color:var(--muted)">${esc(fmtTime(t.startTimeUnixNano))}</td>
+    </tr>`;
+  }).join('');
+}
+
+function orderSpanTree(spans) {
+  const byId = new Map(spans.map((s) => [s.spanId, s]));
+  const kids = new Map();
+  const roots = [];
+  for (const s of spans) {
+    if (s.parentSpanId && byId.has(s.parentSpanId)) {
+      if (!kids.has(s.parentSpanId)) kids.set(s.parentSpanId, []);
+      kids.get(s.parentSpanId).push(s);
+    } else {
+      roots.push(s);
+    }
+  }
+  const out = [];
+  const visit = (s, depth) => {
+    out.push({ span: s, depth });
+    for (const c of (kids.get(s.spanId) || [])) visit(c, depth + 1);
+  };
+  for (const r of roots) visit(r, 0);
+  return out;
+}
+
+function openTrace(traceId) {
+  const trace = state.bundle.traces.find((t) => t.traceId === traceId);
+  if (!trace) return;
+  state.selectedTraceId = traceId;
+  state.selectedSpanId = trace.spans[0] ? trace.spans[0].spanId : null;
+  switchTab('traces');
+  renderTraces();
+  renderWaterfall();
+  $('waterfall-panel').scrollIntoView({ behavior: 'smooth', block: 'start' });
+}
+
+function renderWaterfall() {
+  const panel = $('waterfall-panel');
+  const trace = state.bundle.traces.find((t) => t.traceId === state.selectedTraceId);
+  if (!trace) { panel.style.display = 'none'; return; }
+  panel.style.display = 'block';
+  const totalNs = Math.max(trace.endTimeUnixNano - trace.startTimeUnixNano, 1);
+  const rows = orderSpanTree(trace.spans);
+  const selected = trace.spans.find((s) => s.spanId === state.selectedSpanId) || trace.spans[0];
+  state.selectedSpanId = selected ? selected.spanId : null;
+
+  const ticks = [0, 0.25, 0.5, 0.75, 1].map((f) => `<span>${esc(fmtMs((totalNs * f) / 1e6))}</span>`).join('');
+  const wfRows = rows.map(({ span: s, depth }) => {
+    const left = Math.max(0, Math.min(100, ((s.startTimeUnixNano - trace.startTimeUnixNano) / totalNs) * 100));
+    const width = Math.max(0.5, Math.min(100 - left, ((s.endTimeUnixNano - s.startTimeUnixNano) / totalNs) * 100));
+    const color = s.status === 'ERROR' ? 'var(--err)' : svcColor(s.service);
+    const sel = s.spanId === state.selectedSpanId ? ' selected' : '';
+    const errTag = s.status === 'ERROR' ? '<span class="pill pill-err" style="font-size:0.65rem">ERR</span>' : '';
+    return `<div class="wf-row${sel}" data-sid="${esc(s.spanId)}">
+      <div class="wf-label" style="padding-left:${0.6 + depth * 1.1}rem">
+        <span class="svc-dot" style="background:${color}"></span>
+        <strong>${esc(s.service)}</strong>
+        <span style="overflow:hidden;text-overflow:ellipsis">${esc(s.name)}</span>
+        <span class="pill pill-muted" style="font-size:0.65rem">${esc(s.kind)}</span>${errTag}
+      </div>
+      <div class="wf-track">
+        <div class="wf-bar" style="left:${left.toFixed(2)}%;width:${width.toFixed(2)}%;background:${color}"></div>
+        <span class="wf-bar-text" style="left:${Math.min(left + width, 86).toFixed(2)}%">${esc(fmtMs(s.durationMs))}</span>
+      </div>
+    </div>`;
+  }).join('');
+
+  panel.innerHTML = `
+    <div class="wf-header">
+      <div>
+        <div style="font-size:1rem;font-weight:700">${esc(trace.rootService)} — ${esc(trace.rootOperation)}</div>
+        <div class="mono" style="color:var(--muted)">Trace ID: ${esc(trace.traceId)} · ${trace.spanCount} spans · ${esc(fmtMs(trace.durationMs))} · ${esc(fmtTime(trace.startTimeUnixNano))}</div>
+      </div>
+      <button type="button" class="btn-ghost" id="wf-close">Close</button>
+    </div>
+    <div class="wf-grid">
+      <div class="wf-ruler"><span>Service / Operation</span></div>
+      <div class="wf-ruler">${ticks}</div>
+      ${wfRows}
+    </div>
+    ${selected ? renderSpanDetail(selected, trace) : ''}`;
+}
+
+function renderKVTable(obj) {
+  const entries = Object.entries(obj || {}).sort(([a], [b]) => a.localeCompare(b));
+  if (!entries.length) return '<div style="color:var(--muted);font-size:0.8rem">None</div>';
+  return '<table><tbody>' + entries.map(([k, v]) => `<tr><td class="mono" style="color:#93c5fd;width:42%">${esc(k)}</td><td class="mono">${esc(typeof v === 'object' ? JSON.stringify(v) : v)}</td></tr>`).join('') + '</tbody></table>';
+}
+
+function renderSpanDetail(s, trace) {
+  const offset = (s.startTimeUnixNano - trace.startTimeUnixNano) / 1e6;
+  const eventsHtml = (s.events && s.events.length) ? `<div class="attr-box" style="margin-top:0.75rem"><h4>Events (${s.events.length})</h4>` +
+    s.events.map((e) => `<div style="margin-bottom:0.5rem"><span class="pill">+${esc(fmtMs((e.timeUnixNano - trace.startTimeUnixNano) / 1e6))}</span> <strong>${esc(e.name)}</strong>${renderKVTable(e.attributes)}</div>`).join('') + '</div>' : '';
+  return `<div class="span-detail">
+    <div style="display:flex;flex-wrap:wrap;gap:0.6rem;align-items:center;margin-bottom:0.5rem">
+      <strong>${esc(s.service)} / ${esc(s.name)}</strong>
+      <span class="pill pill-muted">${esc(s.kind)}</span>
+      <span class="pill ${s.status === 'ERROR' ? 'pill-err' : 'pill-ok'}">${esc(s.status)}${s.statusMessage ? ': ' + esc(s.statusMessage) : ''}</span>
+      <span class="mono" style="color:var(--muted)">span=${esc(s.spanId)}${s.parentSpanId ? ' parent=' + esc(s.parentSpanId) : ''} · +${esc(fmtMs(offset))} · dur=${esc(fmtMs(s.durationMs))}${s.scope ? ' · scope=' + esc(s.scope) : ''}</span>
+    </div>
+    <div class="attr-grid">
+      <div class="attr-box"><h4>Span Attributes</h4>${renderKVTable(s.attributes)}</div>
+      <div class="attr-box"><h4>Resource Attributes</h4>${renderKVTable(s.resourceAttributes)}</div>
+    </div>
+    ${eventsHtml}
+  </div>`;
+}
+
+function renderServicesView() {
+  const s = state.analyses.services;
+  const svcRows = (s.services || []).map((r) => `<tr class="clickable" data-filter-svc="${esc(r.service)}">
+    <td><span class="svc-dot" style="display:inline-block;margin-right:6px;background:${svcColor(r.service)}"></span><strong>${esc(r.service)}</strong></td>
+    <td class="num">${r.traceCount}</td><td class="num">${r.spanCount}</td>
+    <td class="num" style="color:${r.errorCount ? 'var(--err)' : 'var(--muted)'}">${r.errorCount} (${(r.errorRate * 100).toFixed(1)}%)</td>
+    <td class="num">${esc(fmtMs(r.avgDurationMs))}</td><td class="num">${esc(fmtMs(r.p95DurationMs))}</td><td class="num">${esc(fmtMs(r.maxDurationMs))}</td>
+  </tr>`).join('') || '<tr><td colspan="7" class="empty">No service data.</td></tr>';
+
+  const opRows = (s.operations || []).map((r) => `<tr class="clickable" data-filter-svc="${esc(r.service)}" data-filter-op="${esc(r.operation)}">
+    <td>${esc(r.service)}</td><td class="mono">${esc(r.operation)}</td>
+    <td class="num">${r.spanCount}</td><td class="num" style="color:${r.errorCount ? 'var(--err)' : 'var(--muted)'}">${r.errorCount}</td>
+    <td class="num">${esc(fmtMs(r.avgDurationMs))}</td><td class="num">${esc(fmtMs(r.p95DurationMs))}</td><td class="num">${esc(fmtMs(r.maxDurationMs))}</td>
+  </tr>`).join('') || '<tr><td colspan="7" class="empty">No operation data.</td></tr>';
+
+  $('view-services').innerHTML = `
+    <div class="panel"><div class="section-title">Services Summary <span style="color:var(--muted);font-weight:400;font-size:0.8rem">(click a row to filter traces)</span></div>
+      <div style="overflow-x:auto"><table><thead><tr><th>Service</th><th class="num">Traces</th><th class="num">Spans</th><th class="num">Errors</th><th class="num">Avg</th><th class="num">P95</th><th class="num">Max</th></tr></thead><tbody>${svcRows}</tbody></table></div>
+    </div>
+    <div class="panel"><div class="section-title">Operations Summary</div>
+      <div style="overflow-x:auto"><table><thead><tr><th>Service</th><th>Operation</th><th class="num">Spans</th><th class="num">Errors</th><th class="num">Avg</th><th class="num">P95</th><th class="num">Max</th></tr></thead><tbody>${opRows}</tbody></table></div>
+    </div>`;
+}
+
+function renderLatencyView() {
+  const l = state.analyses.latency;
+  const maxCount = Math.max(...(l.buckets || []).map((b) => b.count), 1);
+  const cards = [['Min', l.minMs], ['Avg', l.avgMs], ['P50', l.p50Ms], ['P90', l.p90Ms], ['P95', l.p95Ms], ['P99', l.p99Ms], ['Max', l.maxMs]]
+    .map(([k, v]) => `<div class="kpi"><div class="kpi-label">${k}</div><div class="kpi-val">${esc(fmtMs(v))}</div></div>`).join('');
+  const hist = (l.buckets || []).map((b) => `<div class="hist-row" data-min-ms="${b.minMs}">
+    <span class="mono">${esc(b.label)}</span>
+    <div class="hist-track"><div class="hist-fill" style="width:${(b.count / maxCount) * 100}%"></div></div>
+    <span class="num">${b.count}</span>
+  </div>`).join('');
+  const slow = (l.slowestTraces || []).map((t) => `<tr class="clickable" data-tid="${esc(t.traceId)}">
+    <td class="mono">${esc(t.traceId.slice(0, 16))}</td><td><strong>${esc(t.rootService)}</strong> ${esc(t.rootOperation)}</td>
+    <td class="num">${t.spanCount}</td><td>${t.hasError ? '<span class="pill pill-err">ERROR</span>' : '<span class="pill pill-ok">OK</span>'}</td>
+    <td class="num">${esc(fmtMs(t.durationMs))}</td>
+  </tr>`).join('') || '<tr><td colspan="5" class="empty">No traces available.</td></tr>';
+
+  $('view-latency').innerHTML = `
+    <div class="kpis">${cards}</div>
+    <div class="panel"><div class="section-title">Duration Distribution <span style="color:var(--muted);font-weight:400;font-size:0.8rem">(click a bucket to filter)</span></div>${hist}</div>
+    <div class="panel"><div class="section-title">Slowest Traces</div>
+      <div style="overflow-x:auto"><table><thead><tr><th>Trace ID</th><th>Root Operation</th><th class="num">Spans</th><th>Status</th><th class="num">Duration</th></tr></thead><tbody>${slow}</tbody></table></div>
+    </div>`;
+}
+
+function renderErrorsView() {
+  const e = state.analyses.errors;
+  const groups = (e.byOperation || []).map((g) => `<tr class="clickable" data-filter-svc="${esc(g.service)}" data-filter-op="${esc(g.operation)}" data-filter-err="1">
+    <td>${esc(g.service)}</td><td class="mono">${esc(g.operation)}</td><td class="num" style="color:var(--err)">${g.errorCount}</td><td class="mono" style="color:var(--muted)">${esc(g.sampleMessage || '—')}</td>
+  </tr>`).join('') || '<tr><td colspan="4" class="empty">No error spans recorded in this dataset.</td></tr>';
+
+  const traces = (e.errorTraces || []).map((t) => `<tr class="clickable" data-tid="${esc(t.traceId)}">
+    <td class="mono">${esc(t.traceId.slice(0, 16))}</td><td><strong>${esc(t.rootService)}</strong> ${esc(t.rootOperation)}</td>
+    <td class="num" style="color:var(--err)">${t.errorCount}</td><td class="num">${esc(fmtMs(t.durationMs))}</td>
+    <td class="mono" style="color:var(--muted)">${esc(t.sampleMessage || '—')}</td>
+  </tr>`).join('') || '<tr><td colspan="5" class="empty">No error traces found.</td></tr>';
+
+  $('view-errors').innerHTML = `
+    <div class="kpis">
+      <div class="kpi"><div class="kpi-label">Error Traces</div><div class="kpi-val" style="color:${e.errorTraceCount ? 'var(--err)' : 'var(--ok)'}">${e.errorTraceCount} / ${e.totalTraceCount}</div></div>
+      <div class="kpi"><div class="kpi-label">Error Spans</div><div class="kpi-val" style="color:${e.errorSpanCount ? 'var(--err)' : 'var(--ok)'}">${e.errorSpanCount} / ${e.totalSpanCount}</div></div>
+    </div>
+    <div class="panel"><div class="section-title">Errors by Service &amp; Operation</div>
+      <div style="overflow-x:auto"><table><thead><tr><th>Service</th><th>Operation</th><th class="num">Error Spans</th><th>Sample Message</th></tr></thead><tbody>${groups}</tbody></table></div>
+    </div>
+    <div class="panel"><div class="section-title">Error Traces</div>
+      <div style="overflow-x:auto"><table><thead><tr><th>Trace ID</th><th>Root Operation</th><th class="num">Errors</th><th class="num">Duration</th><th>Sample Message</th></tr></thead><tbody>${traces}</tbody></table></div>
+    </div>`;
+}
+
+function switchTab(name) {
+  state.tab = name;
+  document.querySelectorAll('.tab').forEach((el) => el.classList.toggle('active', el.dataset.tab === name));
+  ['traces', 'services', 'latency', 'errors'].forEach((t) => { $('view-' + t).style.display = t === name ? 'block' : 'none'; });
+}
+
+// Event wiring
+$('tabs').addEventListener('click', (e) => { if (e.target.dataset.tab) switchTab(e.target.dataset.tab); });
+['f-svc', 'f-op', 'f-status', 'f-min', 'f-text', 'f-sort'].forEach((id) => $(id).addEventListener('input', renderTraces));
+$('f-clear').addEventListener('click', () => {
+  $('f-svc').value = ''; $('f-op').value = ''; $('f-status').value = '';
+  $('f-min').value = ''; $('f-text').value = ''; $('f-sort').value = 'newest';
+  renderTraces();
+});
+
+document.addEventListener('click', (e) => {
+  if (e.target.id === 'wf-close') { state.selectedTraceId = null; renderWaterfall(); renderTraces(); return; }
+  const wfRow = e.target.closest('.wf-row');
+  if (wfRow && wfRow.dataset.sid) { state.selectedSpanId = wfRow.dataset.sid; renderWaterfall(); return; }
+  const tidRow = e.target.closest('tr[data-tid]');
+  if (tidRow) { openTrace(tidRow.dataset.tid); return; }
+  const fRow = e.target.closest('tr[data-filter-svc]');
+  if (fRow) {
+    $('f-svc').value = fRow.dataset.filterSvc || '';
+    $('f-op').value = fRow.dataset.filterOp || '';
+    $('f-status').value = fRow.dataset.filterErr ? 'error' : '';
+    switchTab('traces'); renderTraces(); return;
+  }
+  const histRow = e.target.closest('.hist-row');
+  if (histRow) { $('f-min').value = histRow.dataset.minMs || ''; switchTab('traces'); renderTraces(); }
+});
+
+// Local file picker & drag-and-drop
+$('open-file-btn').addEventListener('click', () => $('file-input').click());
+$('file-input').addEventListener('change', async (e) => {
+  const f = e.target.files && e.target.files[0];
+  if (!f) return;
+  try { loadDataset(parseTraceText(await f.text()), null, f.name); }
+  catch (err) { showBanner('Failed to parse ' + f.name + ': ' + err.message); }
+  e.target.value = '';
+});
+let dragDepth = 0;
+window.addEventListener('dragenter', (e) => { e.preventDefault(); dragDepth++; $('drop-overlay').classList.add('show'); });
+window.addEventListener('dragover', (e) => e.preventDefault());
+window.addEventListener('dragleave', () => { dragDepth = Math.max(0, dragDepth - 1); if (!dragDepth) $('drop-overlay').classList.remove('show'); });
+window.addEventListener('drop', async (e) => {
+  e.preventDefault(); dragDepth = 0; $('drop-overlay').classList.remove('show');
+  const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+  if (!f) return;
+  try { loadDataset(parseTraceText(await f.text()), null, f.name); }
+  catch (err) { showBanner('Failed to parse ' + f.name + ': ' + err.message); }
+});
+
+async function fetchJSON(url) {
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`${url}: HTTP ${res.status}`);
+  return res.json();
+}
+
+function loadEmbeddedFallback() {
+  return new Promise((resolve, reject) => {
+    if (window.__TRACE_EXPLORER_BUNDLE__) return resolve(window.__TRACE_EXPLORER_BUNDLE__);
+    const s = document.createElement('script');
+    s.src = 'bundle.js';
+    s.onload = () => window.__TRACE_EXPLORER_BUNDLE__ ? resolve(window.__TRACE_EXPLORER_BUNDLE__) : reject(new Error('bundle.js missing data'));
+    s.onerror = () => reject(new Error('bundle.js not found'));
+    document.head.appendChild(s);
+  });
+}
+
+async function init() {
+  const src = new URLSearchParams(window.location.search).get('src');
+  if (src) {
+    try {
+      const res = await fetch(src);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      loadDataset(parseTraceText(await res.text()), null, src);
+    } catch (err) {
+      loadDataset({ schemaVersion: 'v1', traceCount: 0, spanCount: 0, services: [], traces: [] }, null, src);
+      showBanner(`Could not load ?src=${src} (${err.message}). You can also drag & drop or pick a local traces.json file.`);
+    }
+    return;
+  }
+
+  try {
+    const bundle = await fetchJSON('traces.json');
+    const [services, latency, errors] = await Promise.all([
+      fetchJSON('analyses/services.json').catch(() => null),
+      fetchJSON('analyses/latency.json').catch(() => null),
+      fetchJSON('analyses/errors.json').catch(() => null)
+    ]);
+    const analyses = (services && latency && errors) ? { services, latency, errors } : null;
+    loadDataset(bundle, analyses, 'traces.json');
+  } catch {
+    try {
+      const embedded = await loadEmbeddedFallback();
+      loadDataset(embedded.bundle, embedded.analyses, 'bundle.js (local)');
+    } catch {
+      loadDataset({ schemaVersion: 'v1', traceCount: 0, spanCount: 0, services: [], traces: [] }, null, 'No dataset loaded');
+      showBanner('Drop a traces.json file (OTLP/JSON or normalized bundle) onto this page, or click "Load JSON File".');
+    }
+  }
+}
+
+init();
+</script>
+</body>
+</html>
