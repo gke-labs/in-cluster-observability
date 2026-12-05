@@ -1,0 +1,155 @@
+#!/bin/bash
+
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Build the Astro docs site and assemble the static OpenTelemetry e2e trace
+# explorer into docs/site/dist/traces/.
+#
+# Usage:
+#   ./dev/tasks/assemble-docs [options]
+#
+# Options:
+#   --traces-input <path>  Use a local OTLP/JSON traces file instead of
+#                          fetching the latest CI artifact (or env TRACES_INPUT).
+#   --repo <owner/name>    GitHub repository to query for CI trace artifacts
+#                          (default: $REPO, $GITHUB_REPOSITORY, or
+#                          gke-labs/in-cluster-observability).
+#   --no-fetch             Skip fetching remote CI trace artifacts and export
+#                          an empty trace explorer bundle.
+#   -h, --help             Show this help message.
+
+set -o errexit
+set -o nounset
+set -o pipefail
+
+usage() {
+  cat <<'EOF'
+Usage: ./dev/tasks/assemble-docs [options]
+
+Build the Astro docs site via ap and assemble the static OpenTelemetry e2e
+trace explorer into docs/site/dist/traces/.
+
+Options:
+  --traces-input <path>  Local OTLP/JSON traces file (env: TRACES_INPUT)
+  --repo <owner/name>    GitHub repo for CI artifacts (env: REPO)
+  --no-fetch             Skip remote CI artifact fetch; export empty bundle
+  -h, --help             Show this help message
+EOF
+}
+
+TRACES_INPUT="${TRACES_INPUT:-}"
+REPO="${REPO:-${GITHUB_REPOSITORY:-gke-labs/in-cluster-observability}}"
+NO_FETCH=0
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --traces-input)
+      if [[ $# -lt 2 ]]; then
+        echo "error: --traces-input requires a path argument" >&2
+        exit 1
+      fi
+      TRACES_INPUT="$2"
+      shift 2
+      ;;
+    --repo)
+      if [[ $# -lt 2 ]]; then
+        echo "error: --repo requires an owner/name argument" >&2
+        exit 1
+      fi
+      REPO="$2"
+      shift 2
+      ;;
+    --no-fetch)
+      NO_FETCH=1
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "error: unknown option: $1" >&2
+      usage >&2
+      exit 1
+      ;;
+  esac
+done
+
+# Resolve relative --traces-input paths before changing to REPO_ROOT.
+if [[ -n "${TRACES_INPUT}" ]]; then
+  if [[ ! -f "${TRACES_INPUT}" ]]; then
+    echo "error: traces input file not found: ${TRACES_INPUT}" >&2
+    exit 1
+  fi
+  case "${TRACES_INPUT}" in
+    /*) ;;
+    *) TRACES_INPUT="${PWD}/${TRACES_INPUT}" ;;
+  esac
+fi
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(git -C "${SCRIPT_DIR}" rev-parse --show-toplevel)"
+cd "${REPO_ROOT}"
+
+echo "==> Building docs site (ap build docs/site)"
+go run github.com/gke-labs/gke-labs-infra/ap@latest build docs/site
+
+out_dir="${REPO_ROOT}/docs/site/dist/traces"
+tmp_dir="$(mktemp -d)"
+trap 'rm -rf "${tmp_dir}"' EXIT
+
+traces_input="${TRACES_INPUT}"
+if [[ -n "${traces_input}" ]]; then
+  echo "==> Using local traces input: ${traces_input}"
+elif [[ "${NO_FETCH}" -eq 1 ]]; then
+  echo "==> Skipping remote CI trace artifact fetch; exporting empty trace explorer bundle."
+  printf '%s\n' '{}' > "${tmp_dir}/empty-traces.json"
+  traces_input="${tmp_dir}/empty-traces.json"
+else
+  if command -v gh >/dev/null 2>&1; then
+    if run_ids="$(gh api "repos/${REPO}/actions/workflows/ci-presubmits.yaml/runs?branch=main&event=push&status=success&per_page=10" --jq '.workflow_runs[].id' 2>/dev/null)"; then
+      while IFS= read -r run_id; do
+        if [[ -z "${run_id}" ]]; then
+          continue
+        fi
+        artifact_id="$(gh api "repos/${REPO}/actions/runs/${run_id}/artifacts?name=artifacts-ap-e2e-opentelemetry" --jq '[.artifacts[] | select(.expired == false) | .id][0] // empty' 2>/dev/null || true)"
+        if [[ -z "${artifact_id}" ]]; then
+          continue
+        fi
+        if gh api "repos/${REPO}/actions/artifacts/${artifact_id}/zip" > "${tmp_dir}/artifact.zip" 2>/dev/null \
+          && python3 -c 'import sys, zipfile; sys.stdout.buffer.write(zipfile.ZipFile(sys.argv[1]).read("otel-e2e/traces.json"))' "${tmp_dir}/artifact.zip" > "${tmp_dir}/traces.json" 2>/dev/null \
+          && [[ -s "${tmp_dir}/traces.json" ]]; then
+          traces_input="${tmp_dir}/traces.json"
+          echo "==> Using otel-e2e/traces.json from CI Presubmits run ${run_id} (artifact ${artifact_id})"
+          break
+        fi
+      done <<< "${run_ids}"
+    fi
+  fi
+
+  if [[ -z "${traces_input}" ]]; then
+    msg="No recent artifacts-ap-e2e-opentelemetry trace artifact found on main; exporting empty trace explorer bundle."
+    if [[ -n "${GITHUB_ACTIONS:-}" ]]; then
+      echo "::warning::${msg}"
+    else
+      echo "WARNING: ${msg}" >&2
+    fi
+    printf '%s\n' '{}' > "${tmp_dir}/empty-traces.json"
+    traces_input="${tmp_dir}/empty-traces.json"
+  fi
+fi
+
+echo "==> Exporting static trace explorer to ${out_dir}"
+go run -C opentelemetry ./cmd/otelctl export-traces --input "${traces_input}" --output "${out_dir}"
