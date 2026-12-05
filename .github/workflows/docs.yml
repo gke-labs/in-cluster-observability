@@ -17,8 +17,13 @@
 # Astro container plugin pinned in .ap/plugins.yaml (network: false);
 # no npm manifests or Node.js toolchain live in this repository.
 #
-# PRs run build + link/redirect verification only; push-to-main (and
-# manual dispatch) additionally deploy to GitHub Pages.
+# Also assembles the static OpenTelemetry e2e trace explorer into
+# docs/site/dist/traces/ (published at /in-cluster-observability/traces/)
+# from the latest main `artifacts-ap-e2e-opentelemetry` artifact.
+#
+# PRs run build + link/redirect verification only; push-to-main,
+# scheduled refreshes, and manual dispatch additionally deploy to
+# GitHub Pages.
 
 name: Docs
 
@@ -31,6 +36,8 @@ on:
       - 'scripts/verify-internal-links.py'
       - 'scripts/verify-redirects.py'
       - 'scripts/generate-redirects.py'
+      - 'opentelemetry/pkg/traceexplorer/**'
+      - 'opentelemetry/cmd/otelctl/**'
       - '.github/workflows/docs.yml'
   pull_request:
     branches: [main]
@@ -40,16 +47,24 @@ on:
       - 'scripts/verify-internal-links.py'
       - 'scripts/verify-redirects.py'
       - 'scripts/generate-redirects.py'
+      - 'opentelemetry/pkg/traceexplorer/**'
+      - 'opentelemetry/cmd/otelctl/**'
       - '.github/workflows/docs.yml'
+  # Refresh the published /traces/ explorer daily from the latest main
+  # e2e trace artifact even when no docs files changed.
+  schedule:
+    - cron: '0 6 * * *'
   workflow_dispatch:
 
-# Cancel superseded runs so we don't deploy a stale build over a fresh one.
+# Cancel superseded PR runs; serialize main deployments without canceling
+# an in-flight Pages deploy.
 concurrency:
   group: docs-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
-# Least privilege at the workflow level; the Pages grants
-# (`pages: write` + `id-token: write`) are scoped to the deploy job.
+# Least privilege at the workflow level; job-specific grants are scoped
+# below (`actions: read` on build to fetch e2e trace artifacts, and
+# `pages: write` + `id-token: write` on deploy).
 permissions:
   contents: read
 
@@ -57,8 +72,13 @@ jobs:
   build:
     name: build
     runs-on: ubuntu-latest
+    permissions:
+      contents: read # checkout repository sources
+      actions: read # query and download main CI Presubmits trace artifacts
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # ratchet:actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # ratchet:actions/setup-go@v7.1.0
@@ -67,6 +87,41 @@ jobs:
 
       - name: Build docs site
         run: go run github.com/gke-labs/gke-labs-infra/ap@latest build docs/site
+
+      - name: Assemble static trace explorer
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          out_dir="${PWD}/docs/site/dist/traces"
+          tmp_dir="$(mktemp -d)"
+          trap 'rm -rf "${tmp_dir}"' EXIT
+
+          traces_input=""
+          if run_ids="$(gh api "repos/${REPO}/actions/workflows/ci-presubmits.yaml/runs?branch=main&event=push&status=success&per_page=10" --jq '.workflow_runs[].id' 2>/dev/null)"; then
+            for run_id in ${run_ids}; do
+              artifact_id="$(gh api "repos/${REPO}/actions/runs/${run_id}/artifacts?name=artifacts-ap-e2e-opentelemetry" --jq '.artifacts[] | select(.expired == false) | .id' 2>/dev/null | head -n 1 || true)"
+              if [[ -z "${artifact_id}" ]]; then
+                continue
+              fi
+              if gh api "repos/${REPO}/actions/artifacts/${artifact_id}/zip" > "${tmp_dir}/artifact.zip" 2>/dev/null \
+                && python3 -c 'import sys, zipfile; sys.stdout.buffer.write(zipfile.ZipFile(sys.argv[1]).read("otel-e2e/traces.json"))' "${tmp_dir}/artifact.zip" > "${tmp_dir}/traces.json" 2>/dev/null \
+                && [[ -s "${tmp_dir}/traces.json" ]]; then
+                traces_input="${tmp_dir}/traces.json"
+                echo "Using otel-e2e/traces.json from CI Presubmits run ${run_id} (artifact ${artifact_id})"
+                break
+              fi
+            done
+          fi
+
+          if [[ -z "${traces_input}" ]]; then
+            echo "::warning::No recent artifacts-ap-e2e-opentelemetry trace artifact found on main; exporting empty trace explorer bundle."
+            printf '{}\n' > "${tmp_dir}/empty-traces.json"
+            traces_input="${tmp_dir}/empty-traces.json"
+          fi
+
+          go run -C opentelemetry ./cmd/otelctl export-traces --input "${traces_input}" --output "${out_dir}"
 
       # The redirect stubs for legacy Hugo URLs are committed under
       # docs/site/public/ (regenerate with scripts/generate-redirects.py);
@@ -91,14 +146,14 @@ jobs:
     name: deploy
     needs: build
     # PR runs validate the build but must NOT publish to Pages —
-    # only push-to-main (and manual workflow_dispatch from main)
-    # promote to the live site.
+    # only push-to-main, scheduled refreshes, and manual
+    # workflow_dispatch promote to the live site.
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     # The only job that touches Pages: OIDC token + deployment write.
     permissions:
-      pages: write
-      id-token: write
+      pages: write # deploy the assembled site to GitHub Pages
+      id-token: write # mint the OIDC token required by deploy-pages
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
