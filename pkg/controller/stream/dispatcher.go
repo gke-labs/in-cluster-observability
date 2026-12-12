@@ -86,7 +86,7 @@ func (d *Dispatcher) RegisterSession(s *Session) {
 			Body: &cppb.ControllerMessage_SpecDelta{
 				SpecDelta: &cppb.MonitoringSpecDelta{
 					Op:         cppb.MonitoringSpecDelta_UPSERT,
-					Spec:       proto.Clone(spec).(*cppb.MonitoringSpec),
+					Spec:       proto.CloneOf(spec),
 					Generation: d.generation[uid],
 				},
 			},
@@ -124,13 +124,13 @@ func (d *Dispatcher) Apply(current map[string]*cppb.MonitoringSpec) {
 			continue
 		}
 		d.generation[uid]++
-		d.lastSpec[uid] = proto.Clone(spec).(*cppb.MonitoringSpec)
+		d.lastSpec[uid] = proto.CloneOf(spec)
 		if sess, ok := d.sessions[spec.GetNodeName()]; ok {
 			sess.enqueue(&cppb.ControllerMessage{
 				Body: &cppb.ControllerMessage_SpecDelta{
 					SpecDelta: &cppb.MonitoringSpecDelta{
 						Op:         cppb.MonitoringSpecDelta_UPSERT,
-						Spec:       proto.Clone(spec).(*cppb.MonitoringSpec),
+						Spec:       proto.CloneOf(spec),
 						Generation: d.generation[uid],
 					},
 				},
