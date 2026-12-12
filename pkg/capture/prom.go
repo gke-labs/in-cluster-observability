@@ -20,6 +20,7 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
+	"github.com/prometheus/otlptranslator"
 	otelprom "go.opentelemetry.io/otel/exporters/prometheus"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
@@ -46,9 +47,10 @@ func NewPromMeterProvider() (*sdkmetric.MeterProvider, *prometheus.Registry, htt
 		otelprom.WithRegisterer(reg),
 		// Cumulative semantics match Prometheus's expectation; histograms
 		// stay classic for v0.2 (native histograms are a v0.6 toggle per
-		// docs/design/roadmap.md §7).
-		otelprom.WithoutCounterSuffixes(),
-		otelprom.WithoutUnits(),
+		// docs/design/roadmap.md §7). Underscore-escape names without
+		// appending counter or unit suffixes so exported metric names stay
+		// stable across exporter upgrades.
+		otelprom.WithTranslationStrategy(otlptranslator.UnderscoreEscapingWithoutSuffixes),
 		// Disable the SDK's auto-generated target_info / scope_info.
 		// OBI emits its own target_info per discovered workload (with
 		// the workload's K8s/cloud Resource attrs and empty help). The
