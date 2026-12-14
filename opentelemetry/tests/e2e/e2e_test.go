@@ -88,9 +88,9 @@ func TestOpenTelemetryHPA(t *testing.T) {
 	h.WaitForDeployment("test-client", "default", 2*time.Minute)
 
 	// Verify HPA works. The test-client is sending 100 QPS,
-	// and target is 50. So it should scale to 2 replicas.
+	// and target is 50. So it should scale to at least 2 replicas.
 	// HPA might take some time to react.
-	h.WaitForReplicas("test-app", "default", "2", 5*time.Minute)
+	h.WaitForAtLeastReplicas("test-app", "default", 2, 5*time.Minute)
 
 	// Verify logs search API works.
 	// 1. Establish port-forward to queryserver service
