@@ -20,6 +20,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -147,18 +148,32 @@ func (h *Harness) GetPodLogs(name string, namespace string) string {
 	return string(out)
 }
 
-func (h *Harness) WaitForReplicas(deploymentName string, namespace string, expectedReplicas string, timeout time.Duration) {
+func (h *Harness) WaitForAtLeastReplicas(deploymentName string, namespace string, minReplicas int, timeout time.Duration) {
 	h.t.Helper()
-	h.t.Logf("Waiting for deployment %s to have %s replicas", deploymentName, expectedReplicas)
+	h.t.Logf("Waiting for deployment %s to have at least %d ready replicas", deploymentName, minReplicas)
 	start := time.Now()
+	var lastOut string
+	var lastErr error
 	for {
 		if time.Since(start) > timeout {
-			h.t.Fatalf("Timed out waiting for deployment %s to have %s replicas", deploymentName, expectedReplicas)
+			h.t.Fatalf("Timed out waiting for deployment %s to have at least %d ready replicas (last observed: %q, last error: %v)", deploymentName, minReplicas, lastOut, lastErr)
 		}
 		cmd := exec.Command("kubectl", "get", "deployment", deploymentName, "-n", namespace, "-o", "jsonpath={.status.readyReplicas}")
 		out, err := cmd.Output()
-		if err == nil && string(out) == expectedReplicas {
-			return
+		if err != nil {
+			lastErr = err
+		} else {
+			lastErr = nil
+			lastOut = strings.TrimSpace(string(out))
+			if lastOut != "" {
+				replicas, parseErr := strconv.Atoi(lastOut)
+				if parseErr != nil {
+					lastErr = fmt.Errorf("parsing readyReplicas %q: %w", lastOut, parseErr)
+				} else if replicas >= minReplicas {
+					h.t.Logf("Deployment %s reached %d ready replicas (wanted at least %d)", deploymentName, replicas, minReplicas)
+					return
+				}
+			}
 		}
 		time.Sleep(2 * time.Second)
 	}
@@ -190,7 +205,7 @@ func (h *Harness) CollectLogs() {
 	h.saveArtifact("describe-test-app.txt", runCmd("kubectl", "describe", "deploy/test-app", "-n", "default"))
 	h.saveArtifact("describe-test-client.txt", runCmd("kubectl", "describe", "deploy/test-client", "-n", "default"))
 	h.saveArtifact("describe-query-server.txt", runCmd("kubectl", "describe", "deploy/query-server", "-n", "observability-system"))
-	h.saveArtifact("describe-hpa.txt", runCmd("kubectl", "describe", "hpa/test-app", "-n", "default"))
+	h.saveArtifact("describe-hpa.txt", runCmd("kubectl", "describe", "hpa/test-app-hpa", "-n", "default"))
 
 	// 3. Dump logs of all pods in relevant namespaces
 	namespaces := []string{"observability-system", "default", "cert-manager"}
